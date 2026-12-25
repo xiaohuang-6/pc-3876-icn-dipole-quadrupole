@@ -1,0 +1,60 @@
+{
+  "id": "PC-003876",
+  "no": 3876,
+  "title": "Earth\u2019s dipole response to rapid freezing after inner-core nucleation",
+  "summary": "How would a century-long burst of rapid inner-core freezing affect the strength and dominance of Earth's axis-aligned magnetic dipole?",
+  "statement": "If Earth's liquid core was appreciably supercooled before nucleation, initial freezing of the central region could have taken only about a century, comparable to a circulation time in the liquid outer core. Solidification would then inject thermal buoyancy from latent heat and compositional buoyancy from the light elements expelled by the growing solid. In a rapidly rotating, electrically conducting outer core, how does this transient driving set the strength of the surface magnetic dipole aligned with Earth's rotation axis? In particular, when would the pulse strengthen the axial dipole, and when could it break dipole dominance and produce a weak, variable field with substantial higher multipoles?",
+  "field": "interdisciplinary",
+  "sub": "geophysics",
+  "also": [
+    "fluid_dynamics",
+    "plasma"
+  ],
+  "tags": [
+    "geodynamo",
+    "rotating magnetohydrodynamics",
+    "thermochemical convection",
+    "dipole stability",
+    "paleomagnetism"
+  ],
+  "type": "computational_prediction",
+  "status": "open",
+  "recently_solved": false,
+  "year": 2025,
+  "evidence": "E3",
+  "tier": "research_frontier",
+  "checked": "2026-12-05",
+  "sources": [
+    {
+      "venue": "Nature Reviews Earth & Environment",
+      "year": 2025,
+      "url": "https://www.homepages.ucl.ac.uk/~ucfbdxa/pubblicazioni/nree2025.pdf",
+      "role": "posed"
+    },
+    {
+      "title": "Constraining Earth\u2019s core composition from inner core nucleation | Nature Communications",
+      "venue": "Nature Communications",
+      "year": 2025,
+      "url": "https://www.nature.com/articles/s41467-025-62841-4?error=cookies_not_supported&code=0df3fe80-fb35-446d-b4f1-7e8183486448",
+      "role": "restated as open"
+    }
+  ],
+  "verification": "expert",
+  "still_open": "In particular, when would the pulse strengthen the axial dipole, and when could it break dipole dominance and produce a weak, variable field with substantial higher multipoles?",
+  "still_open_source": {
+    "url": "https://www.nature.com/articles/s41467-025-62841-4",
+    "locator": "Discussion"
+  },
+  "settled": [
+    {
+      "text": "Compares thermal scenarios and pre- and post-nucleation simulated dynamos while varying the Prandtl number.",
+      "url": "https://www.ipgp.fr/actus-et-agenda/agenda/seminaires/signature-of-inner-core-nucleation-in-the-paleomagnetic-record-seen-from-geodynamo-simulation/",
+      "locator": ""
+    },
+    {
+      "text": "Bounds the dipole\u2013multipole transition at Ekman numbers down to 2 \u00d7 10\u207b\u2076 in rotating-shell runs with raised Rayleigh number.",
+      "url": "https://doi.org/10.1093/gji/ggag092",
+      "locator": ""
+    }
+  ]
+}

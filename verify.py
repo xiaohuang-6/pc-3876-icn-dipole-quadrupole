@@ -1,0 +1,690 @@
+#!/usr/bin/env python3
+"""Self-contained pure-stdlib verifier for PC-3876 (coupled dipole-quadrupole SDE)."""
+
+import gzip
+import hashlib
+import json
+import math
+import os
+import shutil
+import sys
+import tempfile
+
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+U_CRIT_D = 20.0 / 11.0
+Q_H = 5.0 / 7.0
+Q_C = 5.0 / 3.0
+Q_DB = 1.4
+Q_FLOOR = 0.4
+
+
+def sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def assert_true(cond, msg):
+    if not cond:
+        raise AssertionError(msg)
+
+
+def u_exact(t, amp, w, tp=6.0):
+    z0 = (-tp - w * w) / (math.sqrt(2.0) * w)
+    z1 = (t - tp - w * w) / (math.sqrt(2.0) * w)
+    return (
+        amp
+        * w
+        * math.sqrt(math.pi / 2.0)
+        * math.exp(0.5 * w * w - (t - tp))
+        * (math.erf(z1) - math.erf(z0))
+    )
+
+
+def drift(d, m, q, u):
+    dd = (1.0 + 0.4 * u - d * d - q * m * m) * d
+    dm = (0.6 + u - m * m - 1.4 * d * d) * m
+    return dd, dm
+
+
+def weighted_potential(d, m, q, u):
+    return (
+        -0.7 * (1.0 + 0.4 * u) * d * d
+        + 0.35 * (d ** 4)
+        - 0.5 * q * (0.6 + u) * m * m
+        + 0.25 * q * (m ** 4)
+        + 0.7 * q * d * d * m * m
+    )
+
+
+def check_theorems():
+    # Theorem 1: exact fixed points, Jacobian eigenvalues, codimension-2 point, trapping threshold
+    assert_true(abs(U_CRIT_D - 20.0 / 11.0) < 1e-15, "u_d mismatch")
+    # Dipole branch eigenvalue in m is 0.6 + u - 1.4*(1 + 0.4*u) = 0.44*u - 0.8
+    assert_true(abs(0.44 * U_CRIT_D - 0.8) < 1e-14, "dipole instability threshold failed")
+    # Codimension-2 organizing center q_h = 5/7, u_d = 20/11
+    u_q_at_qh = (1.0 - 0.6 * Q_H) / (Q_H - 0.4)
+    assert_true(abs(u_q_at_qh - U_CRIT_D) < 1e-14, "codim-2 identity failed")
+    assert_true(abs(1.0 - 1.4 * Q_H) < 1e-14, "mixed-mode determinant at q_h failed")
+    # Quadrupole trapping threshold q_c = 5/3 at u = 0
+    assert_true(abs(1.0 - 0.6 * Q_C) < 1e-14, "q_c identity failed")
+
+    # Verify mixed-mode equilibrium satisfies drift == 0 across both branches
+    samples = [
+        (0.35, 3.0),
+        (0.55, 2.5),
+        (0.90, 1.5),
+        (1.40, 1.0),
+        (2.00, 0.0),
+    ]
+    for q, u in samples:
+        det = 1.0 - 1.4 * q
+        d2 = (1.0 - 0.6 * q + (0.4 - q) * u) / det
+        m2 = (0.44 * u - 0.8) / det
+        assert_true(d2 > 0.0 and m2 > 0.0, "expected valid mixed mode")
+        dd, dm = drift(math.sqrt(d2), math.sqrt(m2), q, u)
+        assert_true(abs(dd) < 1e-13 and abs(dm) < 1e-13, "mixed mode drift nonzero")
+
+    # Verify q <= 0.4 guarantees strictly growing d* for all u > u_d
+    for u in [2.0, 10.0, 100.0]:
+        d2 = (1.0 - 0.6 * Q_FLOOR + (0.4 - Q_FLOOR) * u) / (1.0 - 1.4 * Q_FLOOR)
+        assert_true(d2 > 1.0, "q=0.4 dipole floor violated")
+        assert_true(abs(d2 - (1.0 - 0.24) / (1.0 - 0.56)) < 1e-14, "q=0.4 constant d2 violated")
+
+    # Theorem 2: weighted potential gradient identity & unique detailed-balance slice q = 1.4
+    eps = 1e-6
+    for q, u, d, m in [(0.5, 0.4, 0.8, 0.3), (1.4, 0.0, 0.6, 0.5), (2.0, 1.2, 0.4, 0.7)]:
+        dd, dm = drift(d, m, q, u)
+        dv_dd = (weighted_potential(d + eps, m, q, u) - weighted_potential(d - eps, m, q, u)) / (2.0 * eps)
+        dv_dm = (weighted_potential(d, m + eps, q, u) - weighted_potential(d, m - eps, q, u)) / (2.0 * eps)
+        assert_true(abs(1.4 * dd + dv_dd) < 1e-8, "weighted gradient d mismatch")
+        assert_true(abs(q * dm + dv_dm) < 1e-8, "weighted gradient m mismatch")
+        # Drift curl = d(dd)/dm - d(dm)/dd = 2*(1.4 - q)*d*m
+        fdd_m = (drift(d, m + eps, q, u)[0] - drift(d, m - eps, q, u)[0]) / (2.0 * eps)
+        fdm_d = (drift(d + eps, m, q, u)[1] - drift(d - eps, m, q, u)[1]) / (2.0 * eps)
+        curl_exact = 2.0 * (1.4 - q) * d * m
+        assert_true(abs((fdd_m - fdm_d) - curl_exact) < 1e-8, "drift curl identity failed")
+
+    # Unforced barrier at q = 1.4: U = V / 1.4
+    u_dip = weighted_potential(1.0, 0.0, Q_DB, 0.0) / 1.4
+    u_quad = weighted_potential(0.0, math.sqrt(0.6), Q_DB, 0.0) / 1.4
+    delta_u = u_quad - u_dip
+    assert_true(abs(u_dip + 0.25) < 1e-14, "U_dip mismatch")
+    assert_true(abs(u_quad + 0.09) < 1e-14, "U_quad mismatch")
+    assert_true(abs(delta_u - 0.16) < 1e-14, "Delta U mismatch")
+    kramers_exp_max_sig = -2.0 * delta_u / (0.065 ** 2)
+
+    # Theorem 3: exact lag filter vs Euler step across all 4 widths
+    filter_summary = []
+    for sh in range(4):
+        w = 0.1 * (3.0 ** sh)
+        u_num = 0.0
+        dt = 0.002
+        max_euler_err = 0.0
+        u_unit_max = 0.0
+        t_unit_max = 0.0
+        gam_7p1 = 0.0
+        dur_7p1 = 0.0
+        for k in range(15000):
+            t = dt * k
+            pump = math.exp(-0.5 * ((t - 6.0) / w) ** 2)
+            u_num += dt * (pump - u_num)
+            ue = u_exact((k + 1) * dt, 1.0, w)
+            err = abs(u_num - ue)
+            if err > max_euler_err:
+                max_euler_err = err
+            if ue > u_unit_max:
+                u_unit_max = ue
+                t_unit_max = (k + 1) * dt
+            g = 0.44 * 7.1 * ue - 0.8
+            if g > 0.0:
+                gam_7p1 += g * dt
+                dur_7p1 += dt
+        assert_true(max_euler_err < 1e-3, "lag filter Euler mismatch at w=%.1f" % w)
+        filter_summary.append({
+            "shard": sh,
+            "width": w,
+            "u_unit_max": u_unit_max,
+            "t_pk": t_unit_max,
+            "u_max_at_7p1": 7.1 * u_unit_max,
+            "dur_7p1": dur_7p1,
+            "gamma_7p1": gam_7p1,
+            "max_euler_err": max_euler_err,
+            "trunc_phi": 0.5 * math.erfc((6.0 / w) / math.sqrt(2.0)),
+        })
+
+    assert_true(filter_summary[0]["u_max_at_7p1"] < U_CRIT_D, "sh=0 should stay below u_d")
+    assert_true(filter_summary[1]["u_max_at_7p1"] > U_CRIT_D, "sh=1 should exceed u_d")
+    return {
+        "delta_u_q1p4": delta_u,
+        "kramers_exp_sig0p065": kramers_exp_max_sig,
+        "filter_summary": filter_summary,
+    }
+
+
+def check_earth_scaling():
+    r_cmb = 3480.0e3
+    r_icb = 1221.0e3
+    rho_ic = 13000.0
+    l_h = 7.5e5
+    k_ic = 70.0
+    cp_ic = 750.0
+    kappa_ic = k_ic / (rho_ic * cp_ic)
+    sec_yr = 365.25 * 86400.0
+    tau_f = 100.0 * sec_yr
+    mu0 = 4.0 * math.pi * 1.0e-7
+
+    radii_km = [250, 400, 500, 700]
+    rows = []
+    for r_km in radii_km:
+        r0 = r_km * 1.0e3
+        m0 = (4.0 / 3.0) * math.pi * (r0 ** 3) * rho_ic
+        e_l = m0 * l_h
+        q_l_tw = e_l / tau_f * 1.0e-12
+        tau_diff_yr = (r0 ** 2) / (math.pi * math.pi * kappa_ic) / sec_yr
+        q_diff_tw = e_l / (tau_diff_yr * sec_yr) * 1.0e-12
+        rows.append({
+            "r0_km": r_km,
+            "frac_vol": (r0 / r_icb) ** 3,
+            "E_L_J": e_l,
+            "Q_L_100yr_TW": q_l_tw,
+            "ratio_15TW": q_l_tw / 15.0,
+            "tau_diff_Myr": tau_diff_yr * 1.0e-6,
+            "Q_diff_TW": q_diff_tw,
+        })
+
+    ohm_rows = []
+    for sig_msm in [0.5, 1.0, 1.5]:
+        eta = 1.0 / (mu0 * sig_msm * 1.0e6)
+        tau_eta_kyr = (r_cmb ** 2) / (math.pi * math.pi * eta) / (sec_yr * 1.0e3)
+        ohm_rows.append({
+            "sigma_MSm": sig_msm,
+            "eta_m2s": eta,
+            "tau_eta_kyr": tau_eta_kyr,
+            "w_ohm": 100.0 / (tau_eta_kyr * 1.0e3),
+        })
+
+    ro_rows = []
+    for ro0 in [0.02, 0.04, 0.06, 0.08, 0.10]:
+        ro_rows.append({
+            "ro0": ro0,
+            "p_crit_ratio_0p48": (0.12 / ro0) ** (1.0 / 0.48),
+            "p_crit_ratio_0p41": (0.12 / ro0) ** (1.0 / 0.41),
+        })
+
+    return {"latent_rows": rows, "ohm_rows": ohm_rows, "ro_rows": ro_rows}
+
+
+def verify_directory(root_dir):
+    manifest_path = os.path.join(root_dir, "data", "manifest.json")
+    with open(manifest_path, "r") as f:
+        manifest = json.load(f)
+
+    # 1. Verify exact SHA-256 digests of submission/ and data/ artifacts
+    for rel, info in sorted(manifest["files"].items()):
+        full = os.path.join(root_dir, rel)
+        assert_true(os.path.isfile(full), "missing file: %s" % rel)
+        got = sha256_file(full)
+        assert_true(got == info["sha256"], "sha256 mismatch for %s" % rel)
+        assert_true(os.path.getsize(full) == info["bytes"], "size mismatch for %s" % rel)
+
+    # 2. Verify solve_original.cpp dispatches pc==3876 to dynamo()
+    orig_src_path = os.path.join(root_dir, "submission", "solve_original.cpp")
+    with open(orig_src_path, "r") as f:
+        orig_src = f.read()
+    assert_true("if(pc==3876)return dynamo(idx);" in orig_src, "pc==3876 dispatch check failed")
+    assert_true("setprecision(10)" not in orig_src.split("string dynamo(")[1].split("string mantle(")[0],
+                "dynamo setprecision expectation changed")
+
+    # 3. Verify theorems & Earth scaling
+    th = check_theorems()
+    earth = check_earth_scaling()
+
+    # 4. Full scan of all 4,096 archived replicas in data/results_0..3.json.gz
+    shard_stats = []
+    expected_t = [0.25 * k for k in range(120)]
+    for sh in range(4):
+        gz_path = os.path.join(root_dir, "data", "results_%d.json.gz" % sh)
+        with gzip.open(gz_path, "rb") as f:
+            raw = f.read()
+        exp_raw = manifest["raw_shards"]["results_%d.json" % sh]
+        assert_true(len(raw) == exp_raw["bytes"], "raw byte length mismatch shard %d" % sh)
+        assert_true(sha256_bytes(raw) == exp_raw["sha256"], "raw sha256 mismatch shard %d" % sh)
+        doc = json.loads(raw.decode("utf-8"))
+        assert_true(doc["pc"] == 3876 and doc["shard"] == sh and doc["target"] == 1024,
+                    "header mismatch shard %d" % sh)
+        reps = doc["replicas"]
+        assert_true(len(reps) == 1024, "replica count mismatch shard %d" % sh)
+
+        w = 0.1 * (3.0 ** sh)
+        uu = [u_exact(0.01 * k, 1.0, w) for k in range(3001)]
+        u_unit_pk = max(uu)
+        rev_ctrl = dom_ctrl = rev_pulse = dom_pulse = 0
+        end_p = end_n = end_q = end_t = 0
+        end_q_lt = end_q_ge = end_n_lt = end_n_ge = 0
+        cross_ud = 0
+        m_pos_dom = m_neg_dom = 0
+        q_le04_n = q_le04_rev = q_le04_dom = 0
+        q_lt_qh_n = q_lt_qh_dom = q_lt_qh_rev = 0
+        sc_rev_checked = 0
+        max_u0_err = 0.0
+        max_gam = 0.0
+        seen_seeds = set()
+
+        for idx, r in enumerate(reps):
+            exp_seed = 3876 * 1000000000 + sh * 1000000 + idx
+            assert_true(r["seed"] == exp_seed, "seed mismatch shard %d idx %d" % (sh, idx))
+            assert_true(exp_seed not in seen_seeds, "duplicate seed")
+            seen_seeds.add(exp_seed)
+            assert_true(abs(r["width"] - w) < 1e-5, "width mismatch shard %d" % sh)
+            amp = r["buoyancy"]
+            q = r["mode_coupling"]
+            sig = r["noise"]
+            assert_true(0.1 <= amp <= 7.1 + 1e-5, "amp out of range")
+            assert_true(0.35 <= q <= 2.15 + 1e-5, "q out of range")
+            assert_true(0.005 <= sig <= 0.065 + 1e-5, "noise out of range")
+
+            tr0, tr1 = r["traces"]
+            assert_true(len(tr0) == 120 and len(tr1) == 120, "trace length mismatch")
+            for k in range(120):
+                row0 = tr0[k]
+                row1 = tr1[k]
+                assert_true(abs(row0[0] - expected_t[k]) < 1e-9 and abs(row1[0] - expected_t[k]) < 1e-9,
+                            "time grid mismatch")
+                assert_true(row0[3] == 0.0, "control u nonzero")
+                for val in row0 + row1:
+                    assert_true(math.isfinite(val), "non-finite value in shard %d" % sh)
+
+            # Check step-0 timestamp offset bug: row labeled t=0 actually holds u(dt=0.002)
+            u0_exp = 0.002 * amp * math.exp(-0.5 * (6.0 / w) ** 2)
+            u0_err = abs(tr1[0][3] - u0_exp)
+            if u0_err > max_u0_err:
+                max_u0_err = u0_err
+
+            if any(row[1] < 0.0 for row in tr0):
+                rev_ctrl += 1
+            if any(abs(row[2]) > abs(row[1]) for row in tr0):
+                dom_ctrl += 1
+
+            had_rev = any(row[1] < 0.0 for row in tr1)
+            had_dom = any(abs(row[2]) > abs(row[1]) for row in tr1)
+            if had_rev:
+                rev_pulse += 1
+            if had_dom:
+                dom_pulse += 1
+                pk_row = max(tr1, key=lambda x: abs(x[2]))
+                if pk_row[2] >= 0.0:
+                    m_pos_dom += 1
+                else:
+                    m_neg_dom += 1
+
+            u_pk = amp * u_unit_pk
+            if u_pk > U_CRIT_D:
+                cross_ud += 1
+            gam = 0.0
+            if u_pk > U_CRIT_D:
+                for u0v in uu:
+                    gv = 0.44 * amp * u0v - 0.8
+                    if gv > 0.0:
+                        gam += gv * 0.01
+            if gam > max_gam:
+                max_gam = gam
+
+            if q <= Q_FLOOR:
+                q_le04_n += 1
+                if had_rev:
+                    q_le04_rev += 1
+                if had_dom:
+                    q_le04_dom += 1
+            if q < Q_H:
+                q_lt_qh_n += 1
+                if had_dom:
+                    q_lt_qh_dom += 1
+                if had_rev:
+                    q_lt_qh_rev += 1
+                    uq = (1.0 - 0.6 * q) / (q - 0.4)
+                    assert_true(q > Q_FLOOR and max(row[3] for row in tr1) > uq,
+                                "supercritical reversal violated u_max > u_q(q)")
+                    sc_rev_checked += 1
+
+            de, me = tr1[-1][1], tr1[-1][2]
+            if de > 0.5 and abs(me) < 0.3:
+                end_p += 1
+            elif de < -0.5 and abs(me) < 0.3:
+                end_n += 1
+                if q < Q_C:
+                    end_n_lt += 1
+                else:
+                    end_n_ge += 1
+            elif abs(de) < 0.3 and abs(me) > 0.5:
+                end_q += 1
+                if q < Q_C:
+                    end_q_lt += 1
+                else:
+                    end_q_ge += 1
+            else:
+                end_t += 1
+
+        assert_true(rev_ctrl == 0 and dom_ctrl == 0, "unexpected control reversal/takeover")
+        assert_true(q_le04_rev == 0, "q<=0.4 reversal violated Theorem 1")
+        assert_true(max_u0_err < 1e-6, "step-0 offset check failed")
+
+        shard_stats.append({
+            "shard": sh,
+            "width": w,
+            "cross_ud": cross_ud,
+            "max_gam": max_gam,
+            "rev_pulse": rev_pulse,
+            "dom_pulse": dom_pulse,
+            "m_pos_dom": m_pos_dom,
+            "m_neg_dom": m_neg_dom,
+            "end_p": end_p,
+            "end_n": end_n,
+            "end_q": end_q,
+            "end_t": end_t,
+            "end_n_lt": end_n_lt,
+            "end_n_ge": end_n_ge,
+            "end_q_lt": end_q_lt,
+            "end_q_ge": end_q_ge,
+            "q_le04_n": q_le04_n,
+            "q_le04_dom": q_le04_dom,
+            "q_le04_rev": q_le04_rev,
+            "q_lt_qh_n": q_lt_qh_n,
+            "q_lt_qh_dom": q_lt_qh_dom,
+            "q_lt_qh_rev": q_lt_qh_rev,
+            "sc_rev_checked": sc_rev_checked,
+            "max_u0_err": max_u0_err,
+        })
+
+    # Verify exact expected theorem signatures in archived data
+    assert_true(shard_stats[0]["cross_ud"] == 0 and shard_stats[0]["dom_pulse"] == 0, "sh=0 theorem failed")
+    assert_true(shard_stats[1]["cross_ud"] == 434 and shard_stats[1]["dom_pulse"] == 0, "sh=1 delay failed")
+    assert_true(shard_stats[2]["q_lt_qh_dom"] == 0 and shard_stats[2]["dom_pulse"] == 60, "sh=2 q_h split failed")
+    assert_true(shard_stats[3]["rev_pulse"] == 402 and shard_stats[3]["dom_pulse"] == 522, "sh=3 counts mismatch")
+
+    # 5. Cross-check repaired_stats.json consistency
+    with open(os.path.join(root_dir, "data", "repaired_stats.json"), "r") as f:
+        rep = json.load(f)
+    assert_true(rep["pc"] == 3876 and rep["replicas_per_shard"] == 1024, "repaired header mismatch")
+    conv = rep["strong_convergence_vs_heun_dt0p0005"]
+    assert_true(len(conv) == 4, "convergence table length mismatch")
+    assert_true(conv[0]["rms_l2"] > conv[1]["rms_l2"] > conv[2]["rms_l2"] > conv[3]["rms_l2"],
+                "strong convergence not monotone")
+    for sh in range(4):
+        assert_true(rep["orig_full_t30_em"][sh]["ctrl_rev"] == 0, "ctrl rev nonzero in orig_full")
+        assert_true(rep["repaired_untrunc_t150_em"][sh]["ctrl_rev"] == 0, "ctrl rev nonzero in repaired")
+        assert_true(rep["repaired_untrunc_t150_em"][sh]["q_le_04_rev"] == 0, "q<=0.4 rev nonzero in repaired")
+        assert_true(rep["repaired_untrunc_t150_em"][sh]["end_quad_q_lt_qc"] <= 1, "q<qc trapping unresolved")
+    # orig_full_t30_em reuses one std::normal_distribution (different polar stream from per-call nd)
+    assert_true(rep["orig_full_t30_em"][3]["rev"] == 391 and shard_stats[3]["rev_pulse"] == 402,
+                "expected sh=3 rev counts mismatch")
+    step0 = rep["step0_precision_demo"]
+    assert_true(abs(step0["d_diff_exact"] - step0["d_diff_expected"]) < 1e-14, "step-0 CRN identity failed")
+    assert_true(abs(step0["m_diff_exact"] - step0["m_diff_expected"]) < 1e-14, "step-0 CRN m identity failed")
+
+    return th, earth, shard_stats, rep
+
+
+def print_report(th, earth, shard_stats, rep):
+    print("PC-3876 VERIFICATION REPORT")
+    print("===========================")
+    print("dispatch: pc==3876 -> dynamo() [VERIFIED]")
+    print("theorems: u_d=20/11=%.10f q_h=5/7=%.10f q_c=5/3=%.10f q_DB=1.4000000000" % (U_CRIT_D, Q_H, Q_C))
+    print("potential: DeltaU(q=1.4)=%.10f kramers_exp(sig=0.065)=%.4f" % (th["delta_u_q1p4"], th["kramers_exp_sig0p065"]))
+    print("")
+    print("EXACT LAG FILTER (A=7.1, tp=6.0, dt=0.002):")
+    for row in th["filter_summary"]:
+        print(
+            "  sh=%d w=%.1f u_unit_max=%.6f t_pk=%.3f u_max=%.6f dur=%.3f Gamma=%.6f euler_err=%.3e trunc_Phi=%.3e"
+            % (
+                row["shard"],
+                row["width"],
+                row["u_unit_max"],
+                row["t_pk"],
+                row["u_max_at_7p1"],
+                row["dur_7p1"],
+                row["gamma_7p1"],
+                row["max_euler_err"],
+                row["trunc_phi"],
+            )
+        )
+    print("")
+    print("ARCHIVED 4,096 REPLICAS (k%125, t0=0, t_end=29.75, 6-digit format):")
+    for s in shard_stats:
+        print(
+            "  sh=%d w=%.1f cross_ud=%d maxG=%.4f rev=%d dom=%d (+m=%d,-m=%d) end(+d=%d,-d=%d,q=%d,tr=%d) q_lt_qc_trap=%d q_ge_qc_trap=%d q<=0.4(%d/%d/%d) q<qh(%d/%d/%d) sc_rev_ok=%d u0_err=%.3e"
+            % (
+                s["shard"],
+                s["width"],
+                s["cross_ud"],
+                s["max_gam"],
+                s["rev_pulse"],
+                s["dom_pulse"],
+                s["m_pos_dom"],
+                s["m_neg_dom"],
+                s["end_p"],
+                s["end_n"],
+                s["end_q"],
+                s["end_t"],
+                s["end_q_lt"],
+                s["end_q_ge"],
+                s["q_le04_n"],
+                s["q_le04_dom"],
+                s["q_le04_rev"],
+                s["q_lt_qh_n"],
+                s["q_lt_qh_dom"],
+                s["q_lt_qh_rev"],
+                s["sc_rev_checked"],
+                s["max_u0_err"],
+            )
+        )
+    print("")
+    print("FULL-STEP AUDIT VS REPAIRED SOLVER (solve_repaired.cpp):")
+    for label, key in [
+        ("orig_t30_em", "orig_full_t30_em"),
+        ("orig_t150_em", "orig_full_t150_em"),
+        ("orig_t30_heun", "orig_full_t30_heun"),
+        ("repaired_t150_em", "repaired_untrunc_t150_em"),
+    ]:
+        for a in rep[key]:
+            if a["shard"] >= 2:
+                print(
+                    "  %-16s sh=%d +d=%d -d=%d(lt=%d,ge=%d) q=%d(lt=%d,ge=%d) tr=%d rev=%d dom=%d (+m=%d,-m=%d)"
+                    % (
+                        label,
+                        a["shard"],
+                        a["end_pos_d"],
+                        a["end_neg_d"],
+                        a["end_neg_q_lt_qc"],
+                        a["end_neg_q_ge_qc"],
+                        a["end_quad"],
+                        a["end_quad_q_lt_qc"],
+                        a["end_quad_q_ge_qc"],
+                        a["end_trans"],
+                        a["rev"],
+                        a["dom"],
+                        a["m_pos_dom"],
+                        a["m_neg_dom"],
+                    )
+                )
+    print("STRONG CONVERGENCE vs HEUN(dt=0.0005), 32 A>4 sh=3 paths:")
+    for c in rep["strong_convergence_vs_heun_dt0p0005"]:
+        print("  dt=%.4f rms_l2=%.6e max_l2=%.6e cls_diff=%d/%d" % (c["dt"], c["rms_l2"], c["max_l2"], c["cls_diff"], c["n_paths"]))
+    br0 = rep["sh3_branching_orig_t150"]
+    br1 = rep["sh3_branching_repaired_t150"]
+    print(
+        "BRANCHING sh=3 q in (5/7,5/3) min|d|<0.2: orig(+d=%d,-d=%d,P-=%.4f,q>=qc_neg=%d) repaired(+d=%d,-d=%d,P-=%.4f,q>=qc_neg=%d)"
+        % (
+            br0["pos_d"],
+            br0["neg_d"],
+            br0["neg_d"] / float(max(1, br0["pos_d"] + br0["neg_d"])),
+            br0["q_ge_qc_end_neg"],
+            br1["pos_d"],
+            br1["neg_d"],
+            br1["neg_d"] / float(max(1, br1["pos_d"] + br1["neg_d"])),
+            br1["q_ge_qc_end_neg"],
+        )
+    )
+    st0 = rep["step0_precision_demo"]
+    print(
+        "STEP0 PRECISION seed=%d: u1=%.9e d_diff_exact=%.9e d_diff_exp=%.9e"
+        % (st0["seed"], st0["u1"], st0["d_diff_exact"], st0["d_diff_expected"])
+    )
+    print("")
+    print("EARTH CORE SCALING (L_H=750 kJ/kg, rho_IC=13000 kg/m^3, k=70 W/mK, cp=750 J/kgK):")
+    for row in earth["latent_rows"]:
+        print(
+            "  r0=%3dkm fV=%.4f E_L=%.3e J Q_L(100yr)=%.3e TW ratio_15TW=%.3e tau_diff=%.1f Myr Q_diff=%.3f TW"
+            % (row["r0_km"], row["frac_vol"], row["E_L_J"], row["Q_L_100yr_TW"], row["ratio_15TW"], row["tau_diff_Myr"], row["Q_diff_TW"])
+        )
+    for row in earth["ohm_rows"]:
+        print(
+            "  sigma=%.1f MS/m eta=%.3f m^2/s tau_eta=%.1f kyr w_ohm=%.4f"
+            % (row["sigma_MSm"], row["eta_m2s"], row["tau_eta_kyr"], row["w_ohm"])
+        )
+    for row in earth["ro_rows"]:
+        print(
+            "  Ro_l0=%.2f p_crit/p0(0.48)=%.2f p_crit/p0(0.41)=%.2f"
+            % (row["ro0"], row["p_crit_ratio_0p48"], row["p_crit_ratio_0p41"])
+        )
+    print("")
+    print("STATUS: ALL CHECKS PASSED")
+
+
+def run_tamper_tests():
+    tests = []
+
+    def copy_repo(dst):
+        shutil.copytree(os.path.join(ROOT, "data"), os.path.join(dst, "data"))
+        shutil.copytree(os.path.join(ROOT, "submission"), os.path.join(dst, "submission"))
+
+    def mutate_manifest_and_run(name, mutator):
+        td = tempfile.mkdtemp(prefix="pc3876_tamper_")
+        try:
+            copy_repo(td)
+            mutator(td)
+            failed = False
+            try:
+                verify_directory(td)
+            except Exception:
+                failed = True
+            assert_true(failed, "tamper test did not fail: %s" % name)
+            tests.append(name)
+        finally:
+            shutil.rmtree(td)
+
+    def m_manifest_sha(td):
+        p = os.path.join(td, "data", "manifest.json")
+        d = json.load(open(p))
+        d["files"]["submission/solve_original.cpp"]["sha256"] = "0" * 64
+        json.dump(d, open(p, "w"))
+
+    def m_gz_corrupt(td):
+        p = os.path.join(td, "data", "results_0.json.gz")
+        b = bytearray(open(p, "rb").read())
+        b[-10] ^= 0xFF
+        open(p, "wb").write(b)
+
+    def m_dispatch_wrong(td):
+        p = os.path.join(td, "submission", "solve_original.cpp")
+        s = open(p).read().replace("return dynamo(idx);", "return innercore(idx);")
+        open(p, "w").write(s)
+        mp = os.path.join(td, "data", "manifest.json")
+        m = json.load(open(mp))
+        m["files"]["submission/solve_original.cpp"]["sha256"] = sha256_file(p)
+        m["files"]["submission/solve_original.cpp"]["bytes"] = os.path.getsize(p)
+        json.dump(m, open(mp, "w"))
+
+    def rewrite_shard(td, sh, mut):
+        p = os.path.join(td, "data", "results_%d.json.gz" % sh)
+        raw = gzip.open(p, "rb").read()
+        doc = json.loads(raw.decode("utf-8"))
+        mut(doc)
+        new_raw = json.dumps(doc).encode("utf-8")
+        with gzip.open(p, "wb") as f:
+            f.write(new_raw)
+        mp = os.path.join(td, "data", "manifest.json")
+        m = json.load(open(mp))
+        m["files"]["data/results_%d.json.gz" % sh] = {"sha256": sha256_file(p), "bytes": os.path.getsize(p)}
+        m["raw_shards"]["results_%d.json" % sh] = {"sha256": sha256_bytes(new_raw), "bytes": len(new_raw)}
+        json.dump(m, open(mp, "w"))
+
+    def m_bad_seed(td):
+        rewrite_shard(td, 0, lambda d: d["replicas"][0].__setitem__("seed", 999))
+
+    def m_bad_ctrl_u(td):
+        rewrite_shard(td, 0, lambda d: d["replicas"][0]["traces"][0][5].__setitem__(3, 0.1))
+
+    def m_ctrl_rev(td):
+        rewrite_shard(td, 1, lambda d: d["replicas"][0]["traces"][0][5].__setitem__(1, -0.5))
+
+    def m_q_le04_rev(td):
+        def f(d):
+            for r in d["replicas"]:
+                if r["mode_coupling"] <= 0.4:
+                    r["traces"][1][50][1] = -0.2
+                    return
+        rewrite_shard(td, 3, f)
+
+    def m_step0_offset(td):
+        rewrite_shard(td, 3, lambda d: d["replicas"][0]["traces"][1][0].__setitem__(3, 0.5))
+
+    def m_repaired_conv(td):
+        p = os.path.join(td, "data", "repaired_stats.json")
+        d = json.load(open(p))
+        d["strong_convergence_vs_heun_dt0p0005"][3]["rms_l2"] = 1.0
+        json.dump(d, open(p, "w"))
+        mp = os.path.join(td, "data", "manifest.json")
+        m = json.load(open(mp))
+        m["files"]["data/repaired_stats.json"] = {"sha256": sha256_file(p), "bytes": os.path.getsize(p)}
+        json.dump(m, open(mp, "w"))
+
+    def m_repaired_ctrl_rev(td):
+        p = os.path.join(td, "data", "repaired_stats.json")
+        d = json.load(open(p))
+        d["repaired_untrunc_t150_em"][2]["ctrl_rev"] = 1
+        json.dump(d, open(p, "w"))
+        mp = os.path.join(td, "data", "manifest.json")
+        m = json.load(open(mp))
+        m["files"]["data/repaired_stats.json"] = {"sha256": sha256_file(p), "bytes": os.path.getsize(p)}
+        json.dump(m, open(mp, "w"))
+
+    cases = [
+        ("manifest_sha256_tamper", m_manifest_sha),
+        ("gz_bitflip_tamper", m_gz_corrupt),
+        ("dispatch_branch_tamper", m_dispatch_wrong),
+        ("seed_sequence_tamper", m_bad_seed),
+        ("control_u_nonzero_tamper", m_bad_ctrl_u),
+        ("control_reversal_tamper", m_ctrl_rev),
+        ("q_le04_reversal_tamper", m_q_le04_rev),
+        ("step0_offset_tamper", m_step0_offset),
+        ("repaired_nonmonotone_conv_tamper", m_repaired_conv),
+        ("repaired_ctrl_rev_tamper", m_repaired_ctrl_rev),
+    ]
+    for name, fn in cases:
+        mutate_manifest_and_run(name, fn)
+    print("TAMPER TESTS: %d/%d REJECTED" % (len(tests), len(tests)))
+    for t in tests:
+        print("  REJECTED: %s" % t)
+
+
+def main():
+    if "--tamper-check" in sys.argv[1:]:
+        run_tamper_tests()
+        return
+    th, earth, shard_stats, rep = verify_directory(ROOT)
+    print_report(th, earth, shard_stats, rep)
+
+
+if __name__ == "__main__":
+    main()
