@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Self-contained pure-stdlib verifier for PC-3876 (coupled dipole-quadrupole SDE)."""
+"""Self-contained pure-stdlib verifier for PC-3876 (illustrative dipole-quadrupole toy SDE)."""
 
 import gzip
 import hashlib
@@ -165,10 +165,42 @@ def check_theorems():
 
     assert_true(filter_summary[0]["u_max_at_7p1"] < U_CRIT_D, "sh=0 should stay below u_d")
     assert_true(filter_summary[1]["u_max_at_7p1"] > U_CRIT_D, "sh=1 should exceed u_d")
+
+    # Theorem 3 corollary: small-w impulsive limit J = A*w*sqrt(2*pi) at w=0.002
+    imp_rows = []
+    w_imp = 0.002
+    dt_imp = 0.0001
+    n_imp = int(round(12.0 / dt_imp))
+    for amp in [500.0, 1000.0, 2000.0, 5000.0, 10000.0]:
+        j_area = amp * w_imp * math.sqrt(2.0 * math.pi)
+        gam_imp = 0.0 if j_area <= U_CRIT_D else 0.44 * (j_area - U_CRIT_D) - 0.8 * math.log(j_area / U_CRIT_D)
+        gam_ex = 0.0
+        u_pk_ex = 0.0
+        for k in range(int(round(5.98 / dt_imp)), n_imp):
+            t = (k + 0.5) * dt_imp
+            ue = u_exact(t, amp, w_imp)
+            if ue > u_pk_ex:
+                u_pk_ex = ue
+            g = 0.44 * ue - 0.8
+            if g > 0.0:
+                gam_ex += g * dt_imp
+        assert_true(abs(gam_ex - gam_imp) < 0.01, "impulsive Gamma mismatch at A=%.1f" % amp)
+        assert_true(abs(u_pk_ex - j_area) / j_area < 0.01, "impulsive u_max mismatch at A=%.1f" % amp)
+        imp_rows.append({
+            "w": w_imp,
+            "A": amp,
+            "J": j_area,
+            "u_max_exact": u_pk_ex,
+            "gamma_exact": gam_ex,
+            "gamma_imp": gam_imp,
+        })
+    assert_true(imp_rows[-1]["gamma_imp"] > 18.0, "impulsive Gamma(A=10000,w=0.002) check failed")
+
     return {
         "delta_u_q1p4": delta_u,
         "kramers_exp_sig0p065": kramers_exp_max_sig,
         "filter_summary": filter_summary,
+        "impulsive_limit": imp_rows,
     }
 
 
@@ -211,18 +243,9 @@ def check_earth_scaling():
             "sigma_MSm": sig_msm,
             "eta_m2s": eta,
             "tau_eta_kyr": tau_eta_kyr,
-            "w_ohm": 100.0 / (tau_eta_kyr * 1.0e3),
         })
 
-    ro_rows = []
-    for ro0 in [0.02, 0.04, 0.06, 0.08, 0.10]:
-        ro_rows.append({
-            "ro0": ro0,
-            "p_crit_ratio_0p48": (0.12 / ro0) ** (1.0 / 0.48),
-            "p_crit_ratio_0p41": (0.12 / ro0) ** (1.0 / 0.41),
-        })
-
-    return {"latent_rows": rows, "ohm_rows": ohm_rows, "ro_rows": ro_rows}
+    return {"latent_rows": rows, "ohm_rows": ohm_rows}
 
 
 def verify_directory(root_dir):
@@ -432,17 +455,90 @@ def verify_directory(root_dir):
     assert_true(abs(step0["d_diff_exact"] - step0["d_diff_expected"]) < 1e-14, "step-0 CRN identity failed")
     assert_true(abs(step0["m_diff_exact"] - step0["m_diff_expected"]) < 1e-14, "step-0 CRN m identity failed")
 
+    # 6. Verify per-call normal_distribution replay matches solve_original.cpp stream
+    pcr = rep["per_call_nd_replay"]
+    assert_true(len(pcr) == 4, "per_call_nd_replay length mismatch")
+    for row in pcr:
+        a = row["agg"]
+        assert_true(a["ctrl_rev"] == 0 and a["q_le_04_rev"] == 0, "per_call_nd invariant failed")
+    pcr_map = {(r["untrunc"], r["agg"]["shard"]): r["agg"] for r in pcr}
+    assert_true(pcr_map[(0, 2)]["rev"] == 36 and pcr_map[(0, 2)]["dom"] == 60, "per_call sh=2 trunc mismatch")
+    assert_true(
+        pcr_map[(0, 3)]["rev"] == 405
+        and pcr_map[(0, 3)]["dom"] == 524
+        and pcr_map[(0, 3)]["m_pos_dom"] == 425
+        and pcr_map[(0, 3)]["m_neg_dom"] == 99,
+        "per_call sh=3 trunc mismatch",
+    )
+    assert_true(
+        pcr_map[(1, 3)]["rev"] == 370
+        and pcr_map[(1, 3)]["dom"] == 492
+        and pcr_map[(1, 3)]["m_pos_dom"] == 242
+        and pcr_map[(1, 3)]["m_neg_dom"] == 250,
+        "per_call sh=3 untrunc mismatch",
+    )
+
+    # 7. Verify slow q < 5/3 relaxation check at t=150 vs t=500 (sh=3, i=806)
+    sl = rep["sh3_slow_relaxation_check"]
+    assert_true(sl["idx"] == 806 and sl["q"] < Q_C, "slow relaxation parameter mismatch")
+    assert_true(sl["class_t150"] == 2 and sl["class_t500"] == 0 and sl["d_t500"] > 0.9,
+                "slow relaxation recovery check failed")
+
+    # 8. Verify (A, w) takeover sweep beyond archived A<=7.1 box
+    aw = rep["aw_dependence_sweep"]
+    assert_true(len(aw) == 17, "aw_dependence_sweep length mismatch")
+    by_w = {}
+    for e in aw:
+        w = e["w"]
+        amp = e["A"]
+        t_end = e["t_end"]
+        assert_true(e["n"] == 400 and e["q_le_04_rev"] == 0, "aw sweep invariant failed")
+        dt_g = min(0.0005, w / 20.0)
+        ng = int(round(t_end / dt_g))
+        u_pk = 0.0
+        dur = 0.0
+        gam = 0.0
+        for k in range(ng):
+            t = (k + 0.5) * dt_g
+            ue = u_exact(t, amp, w)
+            if ue > u_pk:
+                u_pk = ue
+            g = 0.44 * ue - 0.8
+            if g > 0.0:
+                gam += g * dt_g
+                dur += dt_g
+        assert_true(abs(e["u_max"] - u_pk) < 1e-4 * max(1.0, u_pk), "aw u_max mismatch")
+        assert_true(abs(e["dur"] - dur) < 2e-3, "aw dur mismatch")
+        assert_true(abs(e["gamma"] - gam) < 1e-3 * max(1.0, gam), "aw gamma mismatch")
+        if abs(w - 0.002) < 1e-9 and amp >= 500.0:
+            j_area = amp * w * math.sqrt(2.0 * math.pi)
+            assert_true(abs(e["u_max"] - j_area) / j_area < 0.01, "aw w=0.002 J mismatch")
+        by_w.setdefault(round(w, 6), []).append(e)
+
+    assert_true(sorted(by_w.keys()) == [0.002, 0.1, 0.3], "aw sweep widths mismatch")
+    for wk, rows in by_w.items():
+        rows_s = sorted(rows, key=lambda x: x["A"])
+        assert_true(rows_s[0]["A"] == 7.1 and rows_s[0]["dom"] == 0, "aw A=7.1 dom nonzero at w=%s" % wk)
+        for j in range(len(rows_s) - 1):
+            assert_true(rows_s[j]["dom"] <= rows_s[j + 1]["dom"], "aw dom non-monotone at w=%s" % wk)
+        assert_true(rows_s[-1]["dom"] >= 350, "aw high-A takeover failed at w=%s" % wk)
+    w03 = {e["A"]: e for e in by_w[0.3]}
+    assert_true(w03[30.0]["dom"] >= 350, "w=0.3 A=30 takeover expected high")
+    w002 = {e["A"]: e for e in by_w[0.002]}
+    assert_true(w002[2000.0]["dom"] > 0 and w002[10000.0]["dom"] == 400, "w=0.002 high-A takeover failed")
+
     return th, earth, shard_stats, rep
 
 
 def print_report(th, earth, shard_stats, rep):
-    print("PC-3876 VERIFICATION REPORT")
-    print("===========================")
+    print("PC-3876 VERIFICATION REPORT (ILLUSTRATIVE TOY MODEL)")
+    print("====================================================")
+    print("scope: coefficients (0.4, 0.6, 1.4) and parameter ranges are illustrative toy-model choices, not Earth criteria")
     print("dispatch: pc==3876 -> dynamo() [VERIFIED]")
     print("theorems: u_d=20/11=%.10f q_h=5/7=%.10f q_c=5/3=%.10f q_DB=1.4000000000" % (U_CRIT_D, Q_H, Q_C))
     print("potential: DeltaU(q=1.4)=%.10f kramers_exp(sig=0.065)=%.4f" % (th["delta_u_q1p4"], th["kramers_exp_sig0p065"]))
     print("")
-    print("EXACT LAG FILTER (A=7.1, tp=6.0, dt=0.002):")
+    print("EXACT LAG FILTER (A=7.1 box upper bound, tp=6.0, dt=0.002):")
     for row in th["filter_summary"]:
         print(
             "  sh=%d w=%.1f u_unit_max=%.6f t_pk=%.3f u_max=%.6f dur=%.3f Gamma=%.6f euler_err=%.3e trunc_Phi=%.3e"
@@ -540,8 +636,35 @@ def print_report(th, earth, shard_stats, rep):
         "STEP0 PRECISION seed=%d: u1=%.9e d_diff_exact=%.9e d_diff_exp=%.9e"
         % (st0["seed"], st0["u1"], st0["d_diff_exact"], st0["d_diff_expected"])
     )
+    print("PER-CALL NORMAL_DISTRIBUTION REPLAY:")
+    for row in rep["per_call_nd_replay"]:
+        a = row["agg"]
+        print(
+            "  untrunc=%d t_end=%3.0f sh=%d rev=%d dom=%d (+m=%d,-m=%d)"
+            % (row["untrunc"], row["t_end"], a["shard"], a["rev"], a["dom"], a["m_pos_dom"], a["m_neg_dom"])
+        )
+    sl = rep["sh3_slow_relaxation_check"]
+    print(
+        "SLOW q<5/3 RELAXATION (sh=3, i=%d): q=%.6f t150=(%.4f,%.4f)[cls=%d] t500=(%.4f,%.4f)[cls=%d]"
+        % (sl["idx"], sl["q"], sl["d_t150"], sl["m_t150"], sl["class_t150"], sl["d_t500"], sl["m_t500"], sl["class_t500"])
+    )
     print("")
-    print("EARTH CORE SCALING (L_H=750 kJ/kg, rho_IC=13000 kg/m^3, k=70 W/mK, cp=750 J/kgK):")
+    print("SMALL-w IMPULSIVE LIMIT (w=0.002, J=A*w*sqrt(2*pi)):")
+    for r in th["impulsive_limit"]:
+        print(
+            "  A=%7.1f J=%6.3f u_max=%6.3f Gamma_exact=%.4f Gamma_imp=%.4f"
+            % (r["A"], r["J"], r["u_max_exact"], r["gamma_exact"], r["gamma_imp"])
+        )
+    print("")
+    print("(A, w) TAKEOVER SWEEP (N=400, t_end=30, illustrative toy model; refutes w-only boundary):")
+    for e in rep["aw_dependence_sweep"]:
+        print(
+            "  w=%-5g A=%-7.1f u_max=%6.3f dur=%5.3f Gamma=%6.3f dom=%3d/%d rev=%3d/%d end_neg=%2d end_q=%3d q<=0.4=%d/%d"
+            % (e["w"], e["A"], e["u_max"], e["dur"], e["gamma"], e["dom"], e["n"], e["rev"], e["n"],
+               e["end_neg_d"], e["end_quad"], e["q_le_04_rev"], e["q_le_04_n"])
+        )
+    print("")
+    print("BACKGROUND EARTH-CORE ENERGY BUDGET & REFERENCE TIMESCALES (DECOUPLED FROM TOY MODEL):")
     for row in earth["latent_rows"]:
         print(
             "  r0=%3dkm fV=%.4f E_L=%.3e J Q_L(100yr)=%.3e TW ratio_15TW=%.3e tau_diff=%.1f Myr Q_diff=%.3f TW"
@@ -549,13 +672,8 @@ def print_report(th, earth, shard_stats, rep):
         )
     for row in earth["ohm_rows"]:
         print(
-            "  sigma=%.1f MS/m eta=%.3f m^2/s tau_eta=%.1f kyr w_ohm=%.4f"
-            % (row["sigma_MSm"], row["eta_m2s"], row["tau_eta_kyr"], row["w_ohm"])
-        )
-    for row in earth["ro_rows"]:
-        print(
-            "  Ro_l0=%.2f p_crit/p0(0.48)=%.2f p_crit/p0(0.41)=%.2f"
-            % (row["ro0"], row["p_crit_ratio_0p48"], row["p_crit_ratio_0p41"])
+            "  sigma=%.1f MS/m eta=%.3f m^2/s tau_eta=%.1f kyr"
+            % (row["sigma_MSm"], row["eta_m2s"], row["tau_eta_kyr"])
         )
     print("")
     print("STATUS: ALL CHECKS PASSED")
@@ -659,6 +777,31 @@ def run_tamper_tests():
         m["files"]["data/repaired_stats.json"] = {"sha256": sha256_file(p), "bytes": os.path.getsize(p)}
         json.dump(m, open(mp, "w"))
 
+    def mutate_repaired(td, mut):
+        p = os.path.join(td, "data", "repaired_stats.json")
+        d = json.load(open(p))
+        mut(d)
+        json.dump(d, open(p, "w"))
+        mp = os.path.join(td, "data", "manifest.json")
+        m = json.load(open(mp))
+        m["files"]["data/repaired_stats.json"] = {"sha256": sha256_file(p), "bytes": os.path.getsize(p)}
+        json.dump(m, open(mp, "w"))
+
+    def m_per_call_nd_ctrl(td):
+        mutate_repaired(td, lambda d: d["per_call_nd_replay"][0]["agg"].__setitem__("ctrl_rev", 1))
+
+    def m_slow_relax_cls(td):
+        mutate_repaired(td, lambda d: d["sh3_slow_relaxation_check"].__setitem__("class_t500", 2))
+
+    def m_aw_gamma(td):
+        mutate_repaired(td, lambda d: d["aw_dependence_sweep"][4].__setitem__("gamma", 0.5))
+
+    def m_aw_nonmono(td):
+        mutate_repaired(td, lambda d: d["aw_dependence_sweep"][5].__setitem__("dom", 10))
+
+    def m_aw_qle04(td):
+        mutate_repaired(td, lambda d: d["aw_dependence_sweep"][16].__setitem__("q_le_04_rev", 1))
+
     cases = [
         ("manifest_sha256_tamper", m_manifest_sha),
         ("gz_bitflip_tamper", m_gz_corrupt),
@@ -670,6 +813,11 @@ def run_tamper_tests():
         ("step0_offset_tamper", m_step0_offset),
         ("repaired_nonmonotone_conv_tamper", m_repaired_conv),
         ("repaired_ctrl_rev_tamper", m_repaired_ctrl_rev),
+        ("per_call_nd_ctrl_rev_tamper", m_per_call_nd_ctrl),
+        ("slow_relaxation_class_tamper", m_slow_relax_cls),
+        ("aw_sweep_gamma_tamper", m_aw_gamma),
+        ("aw_sweep_nonmonotone_tamper", m_aw_nonmono),
+        ("aw_sweep_q_le04_rev_tamper", m_aw_qle04),
     ]
     for name, fn in cases:
         mutate_manifest_and_run(name, fn)

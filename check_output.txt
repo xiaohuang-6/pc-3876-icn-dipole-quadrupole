@@ -1,10 +1,11 @@
-PC-3876 VERIFICATION REPORT
-===========================
+PC-3876 VERIFICATION REPORT (ILLUSTRATIVE TOY MODEL)
+====================================================
+scope: coefficients (0.4, 0.6, 1.4) and parameter ranges are illustrative toy-model choices, not Earth criteria
 dispatch: pc==3876 -> dynamo() [VERIFIED]
 theorems: u_d=20/11=1.8181818182 q_h=5/7=0.7142857143 q_c=5/3=1.6666666667 q_DB=1.4000000000
 potential: DeltaU(q=1.4)=0.1600000000 kramers_exp(sig=0.065)=-75.7396
 
-EXACT LAG FILTER (A=7.1, tp=6.0, dt=0.002):
+EXACT LAG FILTER (A=7.1 box upper bound, tp=6.0, dt=0.002):
   sh=0 w=0.1 u_unit_max=0.201043 t_pk=6.180 u_max=1.427407 dur=0.000 Gamma=0.000000 euler_err=7.918e-04 trunc_Phi=0.000e+00
   sh=1 w=0.3 u_unit_max=0.448170 t_pk=6.380 u_max=3.182008 dur=1.184 Gamma=0.420112 euler_err=5.323e-04 trunc_Phi=2.754e-89
   sh=2 w=0.9 u_unit_max=0.758418 t_pk=6.670 u_max=5.384767 dur=3.410 Gamma=3.097724 euler_err=3.512e-04 trunc_Phi=1.308e-11
@@ -32,19 +33,46 @@ STRONG CONVERGENCE vs HEUN(dt=0.0005), 32 A>4 sh=3 paths:
   dt=0.0005 rms_l2=2.530198e-04 max_l2=1.377839e-03 cls_diff=0/32
 BRANCHING sh=3 q in (5/7,5/3) min|d|<0.2: orig(+d=129,-d=133,P-=0.5076,q>=qc_neg=28) repaired(+d=137,-d=102,P-=0.4268,q>=qc_neg=25)
 STEP0 PRECISION seed=3876003000000: u1=9.545627921e-04 d_diff_exact=7.636502337e-07 d_diff_exp=7.636502337e-07
+PER-CALL NORMAL_DISTRIBUTION REPLAY:
+  untrunc=0 t_end= 30 sh=2 rev=36 dom=60 (+m=30,-m=30)
+  untrunc=0 t_end= 30 sh=3 rev=405 dom=524 (+m=425,-m=99)
+  untrunc=1 t_end=150 sh=2 rev=36 dom=60 (+m=30,-m=30)
+  untrunc=1 t_end=150 sh=3 rev=370 dom=492 (+m=242,-m=250)
+SLOW q<5/3 RELAXATION (sh=3, i=806): q=1.628200 t150=(0.1415,0.7528)[cls=2] t500=(0.9950,0.0183)[cls=0]
 
-EARTH CORE SCALING (L_H=750 kJ/kg, rho_IC=13000 kg/m^3, k=70 W/mK, cp=750 J/kgK):
+SMALL-w IMPULSIVE LIMIT (w=0.002, J=A*w*sqrt(2*pi)):
+  A=  500.0 J= 2.507 u_max= 2.489 Gamma_exact=0.0453 Gamma_imp=0.0460
+  A= 1000.0 J= 5.013 u_max= 4.978 Gamma_exact=0.5928 Gamma_imp=0.5944
+  A= 2000.0 J=10.027 u_max= 9.956 Gamma_exact=2.2434 Gamma_imp=2.2457
+  A= 5000.0 J=25.066 u_max=24.889 Gamma_exact=8.1272 Gamma_imp=8.1302
+  A=10000.0 J=50.133 u_max=49.779 Gamma_exact=18.6014 Gamma_imp=18.6049
+
+(A, w) TAKEOVER SWEEP (N=400, t_end=30, illustrative toy model; refutes w-only boundary):
+  w=0.3   A=7.1     u_max= 3.182 dur=1.184 Gamma= 0.420 dom=  0/400 rev=  0/400 end_neg= 0 end_q=  0 q<=0.4=0/12
+  w=0.3   A=10.0    u_max= 4.482 dur=1.632 Gamma= 1.048 dom=  0/400 rev=  0/400 end_neg= 0 end_q=  0 q<=0.4=0/12
+  w=0.3   A=15.0    u_max= 6.723 dur=2.135 Gamma= 2.320 dom= 73/400 rev= 44/400 end_neg= 4 end_q= 34 q<=0.4=0/12
+  w=0.3   A=20.0    u_max= 8.963 dur=2.482 Gamma= 3.707 dom=214/400 rev=140/400 end_neg=18 end_q= 96 q<=0.4=0/12
+  w=0.3   A=30.0    u_max=13.445 dur=2.962 Gamma= 6.643 dom=388/400 rev=269/400 end_neg=58 end_q=136 q<=0.4=0/12
+  w=0.3   A=50.0    u_max=22.409 dur=3.555 Gamma=12.797 dom=400/400 rev=331/400 end_neg=89 end_q=147 q<=0.4=0/12
+  w=0.1   A=7.1     u_max= 1.427 dur=0.000 Gamma= 0.000 dom=  0/400 rev=  0/400 end_neg= 0 end_q=  0 q<=0.4=0/12
+  w=0.1   A=15.0    u_max= 3.016 dur=0.725 Gamma= 0.207 dom=  0/400 rev=  0/400 end_neg= 0 end_q=  0 q<=0.4=0/12
+  w=0.1   A=30.0    u_max= 6.031 dur=1.490 Gamma= 1.268 dom=  5/400 rev=  3/400 end_neg= 0 end_q=  3 q<=0.4=0/12
+  w=0.1   A=50.0    u_max=10.052 dur=2.038 Gamma= 3.042 dom=138/400 rev= 84/400 end_neg= 9 end_q= 61 q<=0.4=0/12
+  w=0.1   A=100.0   u_max=20.104 dur=2.772 Gamma= 7.975 dom=395/400 rev=290/400 end_neg=68 end_q=138 q<=0.4=0/12
+  w=0.002 A=7.1     u_max= 0.035 dur=0.000 Gamma= 0.000 dom=  0/400 rev=  0/400 end_neg= 0 end_q=  0 q<=0.4=0/12
+  w=0.002 A=500.0   u_max= 2.489 dur=0.320 Gamma= 0.045 dom=  0/400 rev=  0/400 end_neg= 0 end_q=  0 q<=0.4=0/12
+  w=0.002 A=1000.0  u_max= 4.978 dur=1.015 Gamma= 0.593 dom=  0/400 rev=  0/400 end_neg= 0 end_q=  0 q<=0.4=0/12
+  w=0.002 A=2000.0  u_max= 9.956 dur=1.709 Gamma= 2.243 dom= 53/400 rev= 29/400 end_neg= 4 end_q= 23 q<=0.4=0/12
+  w=0.002 A=5000.0  u_max=24.889 dur=2.627 Gamma= 8.127 dom=392/400 rev=293/400 end_neg=70 end_q=139 q<=0.4=0/12
+  w=0.002 A=10000.0 u_max=49.779 dur=3.320 Gamma=18.601 dom=400/400 rev=344/400 end_neg=93 end_q=142 q<=0.4=0/12
+
+BACKGROUND EARTH-CORE ENERGY BUDGET & REFERENCE TIMESCALES (DECOUPLED FROM TOY MODEL):
   r0=250km fV=0.0086 E_L=6.381e+26 J Q_L(100yr)=2.022e+05 TW ratio_15TW=1.348e+04 tau_diff=28.0 Myr Q_diff=0.723 TW
   r0=400km fV=0.0352 E_L=2.614e+27 J Q_L(100yr)=8.283e+05 TW ratio_15TW=5.522e+04 tau_diff=71.6 Myr Q_diff=1.158 TW
   r0=500km fV=0.0687 E_L=5.105e+27 J Q_L(100yr)=1.618e+06 TW ratio_15TW=1.078e+05 tau_diff=111.8 Myr Q_diff=1.447 TW
   r0=700km fV=0.1884 E_L=1.401e+28 J Q_L(100yr)=4.439e+06 TW ratio_15TW=2.959e+05 tau_diff=219.1 Myr Q_diff=2.026 TW
-  sigma=0.5 MS/m eta=1.592 m^2/s tau_eta=24.4 kyr w_ohm=0.0041
-  sigma=1.0 MS/m eta=0.796 m^2/s tau_eta=48.9 kyr w_ohm=0.0020
-  sigma=1.5 MS/m eta=0.531 m^2/s tau_eta=73.3 kyr w_ohm=0.0014
-  Ro_l0=0.02 p_crit/p0(0.48)=41.80 p_crit/p0(0.41)=79.06
-  Ro_l0=0.04 p_crit/p0(0.48)=9.86 p_crit/p0(0.41)=14.58
-  Ro_l0=0.06 p_crit/p0(0.48)=4.24 p_crit/p0(0.41)=5.42
-  Ro_l0=0.08 p_crit/p0(0.48)=2.33 p_crit/p0(0.41)=2.69
-  Ro_l0=0.10 p_crit/p0(0.48)=1.46 p_crit/p0(0.41)=1.56
+  sigma=0.5 MS/m eta=1.592 m^2/s tau_eta=24.4 kyr
+  sigma=1.0 MS/m eta=0.796 m^2/s tau_eta=48.9 kyr
+  sigma=1.5 MS/m eta=0.531 m^2/s tau_eta=73.3 kyr
 
 STATUS: ALL CHECKS PASSED

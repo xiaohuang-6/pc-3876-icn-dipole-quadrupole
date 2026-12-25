@@ -1,4 +1,7 @@
-// Repaired PC-3876 coupled dipole-quadrupole Langevin SDE solver.
+// Repaired PC-3876 illustrative dipole-quadrupole toy Langevin SDE solver.
+// Note: Coefficients (0.4, 0.6, 1.4), initial state (1, 0.12, 0), tp=6, and parameter
+// ranges are illustrative toy-model choices inherited from solve_original.cpp (dynamo(),
+// pc==3876), not derived from 3D rotating-MHD dynamo theory or Earth-core parameters.
 // Fixes relative to archived solve_original.cpp (dynamo(), pc==3876):
 //   1. Guards REPS with #ifndef so callers can override ensemble size.
 //   2. Outputs 17-digit IEEE-754 precision (replaces default setprecision(6)).
@@ -10,6 +13,8 @@
 //      integration step (eliminating k%125 subsampling misses).
 //   7. Supports both Euler-Maruyama (--heun=0) and stochastic Heun (--heun=1) with exact
 //      paired Brownian increments for strong-convergence auditing.
+//   8. Emits per-call normal_distribution replay checks, (A, w) takeover sweep beyond
+//      the archived A<=7.1 box, and t_end=500 check on slow q<5/3 relaxation.
 //
 // Compile: g++ -O3 -std=c++17 -fopenmp submission/solve_repaired.cpp -o solve_repaired
 // Run:     OMP_NUM_THREADS=4 ./solve_repaired --stats data/repaired_stats.json
@@ -97,7 +102,8 @@ TraceSummary integrate_trajectory(
     double d0 = 1.0,
     double m0 = 0.12,
     double u0 = 0.0,
-    double tp = 6.0
+    double tp = 6.0,
+    bool per_call_nd = false
 ) {
     std::normal_distribution<double> nd;
     double d = d0, m = m0, u = u0;
@@ -113,8 +119,8 @@ TraceSummary integrate_trajectory(
     for (long long k = 0; k < nsteps; ++k) {
         double t = t_start + dt * static_cast<double>(k);
         double pump1 = (mode ? p.buoyancy : 0.0) * std::exp(-0.5 * sq((t - tp) / p.width));
-        double g1 = nd(rng);
-        double g2 = nd(rng);
+        double g1 = per_call_nd ? std::normal_distribution<double>()(rng) : nd(rng);
+        double g2 = per_call_nd ? std::normal_distribution<double>()(rng) : nd(rng);
         double dW1 = sqrt_dt * p.noise * g1;
         double dW2 = sqrt_dt * p.noise * g2;
 
@@ -175,7 +181,9 @@ struct ShardAgg {
     int ctrl_rev = 0, ctrl_dom = 0;
 };
 
-ShardAgg run_ensemble_shard(int sh, double dt, double t_end, bool untruncated, bool use_heun, int mode = 1) {
+ShardAgg run_ensemble_shard(
+    int sh, double dt, double t_end, bool untruncated, bool use_heun, int mode = 1, bool per_call_nd = false
+) {
     ShardAgg agg;
     agg.sh = sh;
     agg.width = 0.1 * std::pow(3.0, sh);
@@ -190,8 +198,8 @@ ShardAgg run_ensemble_shard(int sh, double dt, double t_end, bool untruncated, b
         std::mt19937_64 rng;
         Params p = draw_params(3876, sh, i, rng);
         double t0 = untruncated ? std::min(0.0, 6.0 - 6.0 * p.width) : 0.0;
-        TraceSummary s_pulse = integrate_trajectory(p, rng, dt, t0, t_end, mode, use_heun);
-        TraceSummary s_ctrl = integrate_trajectory(p, rng, dt, t0, t_end, 0, use_heun);
+        TraceSummary s_pulse = integrate_trajectory(p, rng, dt, t0, t_end, mode, use_heun, 1.0, 0.12, 0.0, 6.0, per_call_nd);
+        TraceSummary s_ctrl = integrate_trajectory(p, rng, dt, t0, t_end, 0, use_heun, 1.0, 0.12, 0.0, 6.0, per_call_nd);
         results[i] = std::make_tuple(p, s_pulse, s_ctrl);
     }
 
@@ -264,6 +272,70 @@ struct ConvEntry {
     double max_l2;
     int cls_diff;
 };
+
+struct AWSweepEntry {
+    double w;
+    double amp;
+    int n;
+    double dt;
+    double t_end;
+    double u_max;
+    double dur;
+    double gamma;
+    int dom;
+    int rev;
+    int end_neg_d;
+    int end_quad;
+    int q_le_04_n;
+    int q_le_04_rev;
+};
+
+double u_exact_lag(double t, double amp, double w, double t0 = 0.0, double tp = 6.0) {
+    double z0 = (t0 - tp - w * w) / (std::sqrt(2.0) * w);
+    double z1 = (t - tp - w * w) / (std::sqrt(2.0) * w);
+    return amp * w * std::sqrt(M_PI / 2.0) * std::exp(0.5 * w * w - (t - tp))
+           * (std::erf(z1) - std::erf(z0));
+}
+
+AWSweepEntry run_aw_point(double w, double amp, int n_runs, double dt, double t_end) {
+    const double tp = 6.0;
+    const double t0 = std::min(0.0, tp - 6.0 * w);
+    int dom = 0, rev = 0, end_neg = 0, end_quad = 0, q_le_04_n = 0, q_le_04_rev = 0;
+
+    #pragma omp parallel for schedule(static) reduction(+:dom,rev,end_neg,end_quad,q_le_04_n,q_le_04_rev)
+    for (int i = 0; i < n_runs; ++i) {
+        std::mt19937_64 rng(3876009000000LL + i);
+        auto un = [&]() { return std::generate_canonical<double, 53>(rng); };
+        double q = 0.35 + 1.8 * un();
+        double sig = 0.005 + 0.06 * un();
+        Params p{3876, -1, i, 3876009000000LL + i, w, amp, q, sig};
+        TraceSummary s = integrate_trajectory(p, rng, dt, t0, t_end, 1, false, 1.0, 0.12, 0.0, tp, false);
+        dom += s.dom;
+        rev += s.rev;
+        if (s.final_class == 1) ++end_neg;
+        else if (s.final_class == 2) ++end_quad;
+        if (q <= 0.4) {
+            ++q_le_04_n;
+            q_le_04_rev += s.rev;
+        }
+    }
+
+    // Exact erf lag-filter peak, duration above u_d=20/11, and Gamma(A, w)
+    double dt_g = std::min(0.0005, w / 20.0);
+    long long ng = std::llround((t_end - t0) / dt_g);
+    double u_max = 0.0, dur = 0.0, gamma = 0.0;
+    for (long long k = 0; k < ng; ++k) {
+        double t = t0 + (static_cast<double>(k) + 0.5) * dt_g;
+        double ue = u_exact_lag(t, amp, w, t0, tp);
+        if (ue > u_max) u_max = ue;
+        double g = 0.44 * ue - 0.8;
+        if (g > 0.0) {
+            gamma += g * dt_g;
+            dur += dt_g;
+        }
+    }
+    return {w, amp, n_runs, dt, t_end, u_max, dur, gamma, dom, rev, end_neg, end_quad, q_le_04_n, q_le_04_rev};
+}
 
 }  // namespace
 
@@ -382,7 +454,36 @@ int main(int argc, char** argv) {
     auto br_orig = branching_stats(false);
     auto br_rep = branching_stats(true);
 
-    // 4. Write deterministic JSON (17-digit precision, no timestamps or paths)
+    // 4. Per-call std::normal_distribution replay check (backs exact solve_original.cpp stream)
+    struct PerCallRow { int untrunc; double t_end; ShardAgg agg; };
+    std::vector<PerCallRow> per_call_rows;
+    for (int untrunc : {0, 1}) {
+        double te = untrunc ? 150.0 : 30.0;
+        for (int sh : {2, 3}) {
+            per_call_rows.push_back({untrunc, te, run_ensemble_shard(sh, 0.002, te, untrunc != 0, false, 1, true)});
+        }
+    }
+
+    // 5. Slow q < 5/3 relaxation check at t=150 vs t=500 (sh=3, i=806, untruncated)
+    int slow_idx = 806;
+    std::mt19937_64 r_slow;
+    Params p_slow = draw_params(3876, 3, slow_idx, r_slow);
+    TraceSummary s_slow_150 = integrate_trajectory(p_slow, r_slow, 0.002, -10.2, 150.0, 1, false);
+    TraceSummary s_slow_500 = integrate_trajectory(p_slow, r_slow, 0.002, -10.2, 500.0, 1, false);
+
+    // 6. (A, w) takeover-boundary sweep beyond archived A<=7.1 (N=400, t_end=30)
+    std::vector<AWSweepEntry> aw_sweep;
+    for (double amp : {7.1, 10.0, 15.0, 20.0, 30.0, 50.0}) {
+        aw_sweep.push_back(run_aw_point(0.3, amp, 400, 0.002, 30.0));
+    }
+    for (double amp : {7.1, 15.0, 30.0, 50.0, 100.0}) {
+        aw_sweep.push_back(run_aw_point(0.1, amp, 400, 0.002, 30.0));
+    }
+    for (double amp : {7.1, 500.0, 1000.0, 2000.0, 5000.0, 10000.0}) {
+        aw_sweep.push_back(run_aw_point(0.002, amp, 400, 0.0002, 30.0));
+    }
+
+    // 7. Write deterministic JSON (17-digit precision, no timestamps or paths)
     std::ofstream out(stats_path);
     if (!out) {
         std::cerr << "Failed to open output file: " << stats_path << "\n";
@@ -432,6 +533,50 @@ int main(int argc, char** argv) {
     };
     emit_br("sh3_branching_orig_t150", br_orig, true);
     emit_br("sh3_branching_repaired_t150", br_rep, true);
+
+    out << "  \"per_call_nd_replay\": [\n";
+    for (size_t i = 0; i < per_call_rows.size(); ++i) {
+        out << "    {\"untrunc\":" << per_call_rows[i].untrunc
+            << ",\"t_end\":" << per_call_rows[i].t_end
+            << ",\"agg\":";
+        write_agg_json(out, per_call_rows[i].agg);
+        out << "}" << (i + 1 < per_call_rows.size() ? "," : "") << "\n";
+    }
+    out << "  ],\n";
+
+    out << "  \"sh3_slow_relaxation_check\": {\"idx\":" << slow_idx
+        << ",\"seed\":" << p_slow.seed
+        << ",\"q\":" << p_slow.mode_coupling
+        << ",\"buoyancy\":" << p_slow.buoyancy
+        << ",\"noise\":" << p_slow.noise
+        << ",\"d_t150\":" << s_slow_150.d_end
+        << ",\"m_t150\":" << s_slow_150.m_end
+        << ",\"class_t150\":" << s_slow_150.final_class
+        << ",\"d_t500\":" << s_slow_500.d_end
+        << ",\"m_t500\":" << s_slow_500.m_end
+        << ",\"class_t500\":" << s_slow_500.final_class
+        << "},\n";
+
+    out << "  \"aw_dependence_sweep\": [\n";
+    for (size_t i = 0; i < aw_sweep.size(); ++i) {
+        const auto& e = aw_sweep[i];
+        out << "    {\"w\":" << e.w
+            << ",\"A\":" << e.amp
+            << ",\"n\":" << e.n
+            << ",\"dt\":" << e.dt
+            << ",\"t_end\":" << e.t_end
+            << ",\"u_max\":" << e.u_max
+            << ",\"dur\":" << e.dur
+            << ",\"gamma\":" << e.gamma
+            << ",\"dom\":" << e.dom
+            << ",\"rev\":" << e.rev
+            << ",\"end_neg_d\":" << e.end_neg_d
+            << ",\"end_quad\":" << e.end_quad
+            << ",\"q_le_04_n\":" << e.q_le_04_n
+            << ",\"q_le_04_rev\":" << e.q_le_04_rev
+            << "}" << (i + 1 < aw_sweep.size() ? "," : "") << "\n";
+    }
+    out << "  ],\n";
 
     // 5. High-precision step-0 check for sh=3 seed 3876003000000 (proves 6-digit formatting bug)
     {
