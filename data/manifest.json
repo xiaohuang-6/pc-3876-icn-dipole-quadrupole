@@ -1,8 +1,12 @@
 {
   "files": {
+    "data/magic_dynamo_summary.json": {
+      "bytes": 101427,
+      "sha256": "72f1194f3bb8649bd4a76656e54d0b933840af4608afb8bbba3fbe1d5ecd22b4"
+    },
     "data/repaired_stats.json": {
-      "bytes": 13036,
-      "sha256": "6b03835d4e32663ce8502e4df00c3fd69236339afd0e99888871e56087eecd95"
+      "bytes": 14186,
+      "sha256": "aecd7fc1bd98fb8e0f0942a4aed8929821126a86f41e90008cee901d34e79b2f"
     },
     "data/results_0.json.gz": {
       "bytes": 2422467,
@@ -20,6 +24,14 @@
       "bytes": 2789564,
       "sha256": "88c5e625ca5ee6197d74a204e496c023e82dcb3bdd9cef78b9a1e47e656075ba"
     },
+    "submission/magic_input_example.nml": {
+      "bytes": 711,
+      "sha256": "d79444dcd7ab2741c05d2c84e14b483fd6260150f84d74c526fdd27db69009cb"
+    },
+    "submission/magic_pulse.patch": {
+      "bytes": 13580,
+      "sha256": "bbc7e93c86172b5a2989af2768873a57969e59f5b2c54c84610dbb7792cdceeb"
+    },
     "submission/problem.json": {
       "bytes": 2941,
       "sha256": "3dacbfa761e9c6b3c98ec41632be39eddb0892929d28aaf1ea7eee1d8edaecee"
@@ -29,8 +41,8 @@
       "sha256": "1f11d2209e99e9c015407e8d56ea84a0d8c587a582d12235e26563a666be0be0"
     },
     "submission/solve_repaired.cpp": {
-      "bytes": 24113,
-      "sha256": "4722510dc765fed799c45c7b64c1dd0183bbe10f95fd22f59cbbe79c9b4f659e"
+      "bytes": 27782,
+      "sha256": "cb565693b3992965af61229331b690f9b2563803264f961a3e9bc1190dafab0d"
     }
   },
   "pc": 3876,

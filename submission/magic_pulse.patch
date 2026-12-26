@@ -1,0 +1,291 @@
+diff --git a/src/Namelists.f90 b/src/Namelists.f90
+index 84321b2..ac0d40c 100644
+--- a/src/Namelists.f90
++++ b/src/Namelists.f90
+@@ -87,7 +87,7 @@ contains
+       &    r_LCR,nVarDiff,nVarVisc,difExp,nVarEps,interior_model, &
+       &    nVarEntropyGrad,l_isothermal,ktopp,po,prec_angle,      &
+       &    dilution_fac,stef,tmelt,phaseDiffFac,penaltyFac,       &
+-      &    epsPhase,ktopphi,kbotphi,ampForce
++      &    epsPhase,ktopphi,kbotphi,ampForce,pulse_amp,pulse_t0,pulse_w
+ 
+       namelist/B_external/                                     &
+       &    rrMP,amp_imp,expo_imp,bmax_imp,n_imp,l_imp,         &
+@@ -966,6 +966,9 @@ contains
+       write(n_out,'(''  prec_angle      ='',ES14.6,'','')') prec_angle
+       write(n_out,'(''  dilution_fac    ='',ES14.6,'','')') dilution_fac
+       write(n_out,'(''  ampForce        ='',ES14.6,'','')') ampForce
++      write(n_out,'(''  pulse_amp       ='',ES14.6,'','')') pulse_amp
++      write(n_out,'(''  pulse_t0        ='',ES14.6,'','')') pulse_t0
++      write(n_out,'(''  pulse_w         ='',ES14.6,'','')') pulse_w
+       write(n_out,'(''  epsc0           ='',ES14.6,'','')') epsc0/sq4pi
+       write(n_out,'(''  epscxi0         ='',ES14.6,'','')') epscxi0/sq4pi
+       write(n_out,'(''  Bn              ='',ES14.6,'','')') Bn
+@@ -1415,6 +1418,9 @@ contains
+       radratio    =0.35_cp
+       dilution_fac=0.0_cp    ! centrifugal acceleration
+       ampForce    =0.0_cp    ! External body force amplitude
++      pulse_amp   =0.0_cp    ! PC-3876: relative Gaussian buoyancy pulse amplitude
++      pulse_t0    =0.0_cp    ! PC-3876: pulse center time (viscous units)
++      pulse_w     =1.0_cp    ! PC-3876: pulse width (viscous units)
+       h_tide      =0.0_cp    ! Peak total tidal wall displacement
+       ecc_tide    =0.0_cp    ! Orbital eccentricity (determines relative amplitudes of the components)
+       omega_orb   =0.0_cp    ! Orbital mean motion
+diff --git a/src/magnetic_energy.f90 b/src/magnetic_energy.f90
+index 425194e..b87fec5 100644
+--- a/src/magnetic_energy.f90
++++ b/src/magnetic_energy.f90
+@@ -12,7 +12,7 @@ module magnetic_energy
+    use radial_data, only: n_r_cmb
+    use radial_functions, only: r_icb, r_cmb, r_ic, dr_fac_ic, chebt_ic, &
+        &                       sigma, orho1, r, or2, rscheme_oc
+-   use physical_parameters, only: LFfac, kbotb, ktopb
++   use physical_parameters, only: LFfac, kbotb, ktopb, pulse_amp, pulse_t0, pulse_w
+    use num_param, only: eScale, tScale
+    use blocking, only: st_map, lo_map, llmMag, ulmMag
+    use logic, only: l_cond_ic, l_mag, l_mag_LF, l_save_out, l_earth_likeness, &
+@@ -43,9 +43,9 @@ module magnetic_energy
+    complex(cp), allocatable :: bCMB(:)
+ 
+    integer :: n_dipole_file, n_e_mag_ic_file, n_e_mag_oc_file
+-   integer :: n_compliance_file
++   integer :: n_compliance_file, n_pc3876_file
+    character(len=72) :: dipole_file, e_mag_ic_file, e_mag_oc_file
+-   character(len=72) :: earth_compliance_file
++   character(len=72) :: earth_compliance_file, pc3876_file
+ 
+    public :: initialize_magnetic_energy, get_e_mag, finalize_magnetic_energy
+ 
+@@ -69,12 +69,14 @@ contains
+       e_mag_ic_file='e_mag_ic.'//tag
+       e_mag_oc_file='e_mag_oc.'//tag
+       dipole_file  ='dipole.'//tag
++      pc3876_file  ='pc3876_modes.'//tag
+       if ( rank == 0 .and. (.not. l_save_out) ) then
+          open(newunit=n_e_mag_oc_file, file=e_mag_oc_file, status='new')
+          if ( .not. l_full_sphere ) then
+             open(newunit=n_e_mag_ic_file, file=e_mag_ic_file, status='new')
+          end if
+          open(newunit=n_dipole_file, file=dipole_file, status='new')
++         open(newunit=n_pc3876_file, file=pc3876_file, status='new')
+       end if
+ 
+       if ( l_earth_likeness ) then
+@@ -137,6 +139,7 @@ contains
+          close(n_e_mag_oc_file)
+          if ( .not. l_full_sphere ) close(n_e_mag_ic_file)
+          close(n_dipole_file)
++         close(n_pc3876_file)
+       end if
+ 
+    end subroutine finalize_magnetic_energy
+@@ -196,6 +199,12 @@ contains
+       real(cp) :: e_t_eas_r(n_r_max), e_t_eas_r_global(n_r_max)
+       real(cp) :: e_dipole_r(n_r_max), e_dipole_r_global(n_r_max)
+       real(cp) :: e_dipole_ax_r(n_r_max), e_dipole_ax_r_global(n_r_max)
++      real(cp) :: e_l1_tot_r(n_r_max), e_l1_tot_r_global(n_r_max)
++      real(cp) :: e_l2_tot_r(n_r_max), e_l2_tot_r_global(n_r_max)
++      real(cp) :: e_l3_tot_r(n_r_max), e_l3_tot_r_global(n_r_max)
++      real(cp) :: e_hi_tot_r(n_r_max), e_hi_tot_r_global(n_r_max)
++      real(cp) :: e_l2_cmb, e_l2_cmb_global, e_l3_cmb, e_l3_cmb_global
++      real(cp) :: e_hi_cmb, e_hi_cmb_global, p_fac_out
+ 
+       real(cp) :: e_p_ic_r(n_r_ic_max), e_p_ic_r_global(n_r_ic_max)
+       real(cp) :: e_t_ic_r(n_r_ic_max), e_t_ic_r_global(n_r_ic_max)
+@@ -223,6 +232,7 @@ contains
+       real(cp) :: zon_global, nzon_global
+ 
+       real(cp) :: e_dip_cmb,eTot,eDR
++      real(cp) :: e_l1_tot, e_l2_tot, e_l3_tot, e_hi_tot
+       real(cp) :: theta_dip,phi_dip
+ 
+       complex(cp) :: r_dr_b,b10,b11
+@@ -247,6 +257,9 @@ contains
+       e_es_geo =0.0_cp
+       e_as_geo =0.0_cp
+       e_eas_geo=0.0_cp
++      e_l2_cmb =0.0_cp
++      e_l3_cmb =0.0_cp
++      e_hi_cmb =0.0_cp
+       Dip      =0.0_cp
+       DipCMB   =0.0_cp
+       ad       =0.0_cp
+@@ -270,6 +283,10 @@ contains
+          e_t_eas_r(nR) =0.0_cp
+          e_dipole_r(nR)=0.0_cp
+          e_dipole_ax_r(nR)=0.0_cp
++         e_l1_tot_r(nR)=0.0_cp
++         e_l2_tot_r(nR)=0.0_cp
++         e_l3_tot_r(nR)=0.0_cp
++         e_hi_tot_r(nR)=0.0_cp
+ 
+          !do lm=2,lm_max
+          do lm=max(2,llmMag),ulmMag
+@@ -311,6 +328,18 @@ contains
+                if ( nR == n_r_cmb ) ad = e_dipole_ax_r(nR)
+             end if
+             if ( l == 1 ) e_dipole_r(nR)=e_dipole_r(nR)+e_p_temp
++            if ( l == 1 ) then
++               e_l1_tot_r(nR)=e_l1_tot_r(nR)+e_p_temp+e_t_temp
++            else if ( l == 2 ) then
++               e_l2_tot_r(nR)=e_l2_tot_r(nR)+e_p_temp+e_t_temp
++               if ( nR == n_r_cmb ) e_l2_cmb=e_l2_cmb+e_p_temp
++            else if ( l == 3 ) then
++               e_l3_tot_r(nR)=e_l3_tot_r(nR)+e_p_temp+e_t_temp
++               if ( nR == n_r_cmb ) e_l3_cmb=e_l3_cmb+e_p_temp
++            else if ( l >= 4 ) then
++               e_hi_tot_r(nR)=e_hi_tot_r(nR)+e_p_temp+e_t_temp
++               if ( nR == n_r_cmb ) e_hi_cmb=e_hi_cmb+e_p_temp
++            end if
+ 
+             if ( l_earth_likeness ) then
+                if ( l <= l_max_comp .and. nR == n_r_cmb ) then
+@@ -353,6 +382,10 @@ contains
+       call reduce_radial(e_t_eas_r, e_t_eas_r_global, 0)
+       call reduce_radial(e_dipole_ax_r, e_dipole_ax_r_global, 0)
+       call reduce_radial(e_dipole_r, e_dipole_r_global, 0)
++      call reduce_radial(e_l1_tot_r, e_l1_tot_r_global, 0)
++      call reduce_radial(e_l2_tot_r, e_l2_tot_r_global, 0)
++      call reduce_radial(e_l3_tot_r, e_l3_tot_r_global, 0)
++      call reduce_radial(e_hi_tot_r, e_hi_tot_r_global, 0)
+       call reduce_radial(els_r, els_r_global, 0)
+ 
+       ! reduce some scalars
+@@ -360,6 +393,9 @@ contains
+       call reduce_scalar(e_es_geo, e_es_geo_global, 0)
+       call reduce_scalar(e_as_geo, e_as_geo_global, 0)
+       call reduce_scalar(e_eas_geo, e_eas_geo_global, 0)
++      call reduce_scalar(e_l2_cmb, e_l2_cmb_global, 0)
++      call reduce_scalar(e_l3_cmb, e_l3_cmb_global, 0)
++      call reduce_scalar(e_hi_cmb, e_hi_cmb_global, 0)
+       if ( l_earth_likeness ) then
+          call reduce_scalar(ad, ad_global, 0)
+          call reduce_scalar(nad, nad_global, 0)
+@@ -452,6 +488,10 @@ contains
+          e_t_eas    =rInt_R(e_t_eas_r_global,r,rscheme_oc)
+          e_dipole   =rInt_R(e_dipole_r_global,r,rscheme_oc)
+          e_dipole_ax=rInt_R(e_dipole_ax_r_global,r,rscheme_oc)
++         e_l1_tot   =rInt_R(e_l1_tot_r_global,r,rscheme_oc)
++         e_l2_tot   =rInt_R(e_l2_tot_r_global,r,rscheme_oc)
++         e_l3_tot   =rInt_R(e_l3_tot_r_global,r,rscheme_oc)
++         e_hi_tot   =rInt_R(e_hi_tot_r_global,r,rscheme_oc)
+          elsAnel    =rInt_R(els_r_global,r,rscheme_oc)
+ 
+          fac=half*LFfac*eScale
+@@ -465,6 +505,10 @@ contains
+          e_t_eas    =fac*e_t_eas
+          e_dipole   =fac*e_dipole
+          e_dipole_ax=fac*e_dipole_ax
++         e_l1_tot   =fac*e_l1_tot
++         e_l2_tot   =fac*e_l2_tot
++         e_l3_tot   =fac*e_l3_tot
++         e_hi_tot   =fac*e_hi_tot
+          ! Elsasser must not change with scalings
+          !elsAnel    =eScale*elsAnel
+ 
+@@ -699,6 +743,26 @@ contains
+             &            (e_geo-e_as_geo)/e_geo             ! 20
+             if ( l_save_out ) close(n_dipole_file)
+ 
++            if ( pulse_amp /= 0.0_cp .and. pulse_w > 0.0_cp ) then
++               p_fac_out = pulse_amp * exp(-half * ((time - pulse_t0) / pulse_w)**2)
++            else
++               p_fac_out = 0.0_cp
++            end if
++            if ( l_save_out ) then
++               open(newunit=n_pc3876_file, file=pc3876_file, &
++               &    status='unknown', position='append')
++            end if
++            write(n_pc3876_file,'(1P,ES20.12,14ES16.8)')      &
++            &            time*tScale,                         &! 1
++            &            e_dipole_ax,e_l1_tot,e_l2_tot,       &! 2,3,4
++            &            e_l3_tot,e_hi_tot,                   &! 5,6
++            &            e_dipole_ax_cmb,e_dip_cmb,           &! 7,8
++            &            half*LFfac*eScale*e_l2_cmb_global,   &! 9
++            &            half*LFfac*eScale*e_l3_cmb_global,   &! 10
++            &            half*LFfac*eScale*e_hi_cmb_global,   &! 11
++            &            e_cmb,real(b10),p_fac_out,e_p+e_t     ! 12,13,14,15
++            if ( l_save_out ) close(n_pc3876_file)
++
+             if ( l_earth_likeness ) then
+                if ( l_save_out ) then
+                   open(newunit=n_compliance_file, file=earth_compliance_file,  &
+diff --git a/src/phys_param.f90 b/src/phys_param.f90
+index 46701b8..4dcbbfe 100644
+--- a/src/phys_param.f90
++++ b/src/phys_param.f90
+@@ -110,5 +110,8 @@ module physical_parameters
+    real(cp) :: tmelt          ! Melting temperature
+ 
+    real(cp) :: gammatau_gravi     ! Constant in front of the core/mantle gravitationnal torque (see Aubert et al. 2013)
++   real(cp) :: pulse_amp          ! PC-3876: relative Gaussian buoyancy pulse amplitude
++   real(cp) :: pulse_t0           ! PC-3876: Gaussian buoyancy pulse center time (viscous units)
++   real(cp) :: pulse_w            ! PC-3876: Gaussian buoyancy pulse std dev width (viscous units)
+ 
+ end module physical_parameters
+diff --git a/src/step_time.f90 b/src/step_time.f90
+index 31d0e49..b5fe433 100644
+--- a/src/step_time.f90
++++ b/src/step_time.f90
+@@ -19,7 +19,9 @@ module step_time_mod
+    use radial_data, only: nRstart, nRstop, nRstartMag, nRstopMag, &
+        &                  n_r_icb, n_r_cmb
+    use radial_der, only: get_dr_Rloc, get_ddr_Rloc, exch_ghosts, bulk_to_ghost
+-   use radial_functions, only: rscheme_oc
++   use radial_functions, only: rscheme_oc, rho0, rgrav
++   use physical_parameters, only: BuoFac, pulse_amp, pulse_t0, pulse_w
++   use blocking, only: llm, ulm, lo_map
+    use special, only: l_vr_cmb, l_vr_icb, h_tide, get_tide
+    use logic, only: l_mag, l_mag_LF, l_dtB, l_RMS, l_hel, l_TO,        &
+        &            l_TOmovie, l_r_field, l_cmb_field, l_HTmovie,      &
+@@ -69,7 +71,7 @@ module step_time_mod
+        &                  fill_ghosts_Z
+    use output_mod, only: output
+    use time_schemes, only: type_tscheme
+-   use useful, only: l_correct_step, logWrite
++   use useful, only: l_correct_step, logWrite, abortRun
+    use communications, only: lo2r_field, lo2r_flow, scatter_from_rank0_to_lo, &
+        &                     lo2r_xi,  r2lo_flow, r2lo_s, r2lo_xi,r2lo_field, &
+        &                     lo2r_s, lo2r_press, lo2r_one, r2lo_one
+@@ -137,7 +139,8 @@ contains
+       !-- Timers:
+       type(timer_type) :: rLoop_counter, lmLoop_counter, comm_counter
+       type(timer_type) :: mat_counter, tot_counter, io_counter, pure_counter
+-      real(cp) :: run_time_passed, dt_new
++      real(cp) :: run_time_passed, dt_new, t_buo, p_fac
++      integer :: lm_p, nR_p
+ 
+       !--- Counter:
+       integer :: n_frame          ! No. of movie frames
+@@ -660,6 +663,31 @@ contains
+                   call f_exp_counter%stop_count()
+                end if
+                call lmLoop_counter%stop_count(l_increment=.false.)
++               if ( pulse_amp /= 0.0_cp .and. l_heat ) then
++                  if ( .not. l_single_matrix ) then
++                     call abortRun('pulse_amp requires l_single_matrix=.true.')
++                  end if
++                  if ( pulse_w <= 0.0_cp ) then
++                     call abortRun('pulse_w must be positive')
++                  end if
++                  if ( tscheme%istage == 1 ) then
++                     t_buo = time
++                  else
++                     t_buo = timeStage
++                  end if
++                  p_fac = pulse_amp * exp(-half * ((t_buo - pulse_t0) / pulse_w)**2)
++                  if ( abs(p_fac) > 1.0e-15_cp ) then
++                     do nR_p=2,n_r_max-1
++                        do lm_p=llm,ulm
++                           if ( lo_map%lm2l(lm_p) /= 0 ) then
++                              dwdt%expl(lm_p,nR_p,tscheme%istage) = &
++                              &   dwdt%expl(lm_p,nR_p,tscheme%istage) + &
++                              &   p_fac * BuoFac * rho0(nR_p) * rgrav(nR_p) * s_LMloc(lm_p,nR_p)
++                           end if
++                        end do
++                     end do
++                  end if
++               end if
+             end if
+ 
+             !------------

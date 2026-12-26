@@ -14,7 +14,9 @@
 //   7. Supports both Euler-Maruyama (--heun=0) and stochastic Heun (--heun=1) with exact
 //      paired Brownian increments for strong-convergence auditing.
 //   8. Emits per-call normal_distribution replay checks, (A, w) takeover sweep beyond
-//      the archived A<=7.1 box, and t_end=500 check on slow q<5/3 relaxation.
+//      the archived A<=7.1 box, t_end=500 check on slow q<5/3 relaxation, noisy
+//      subthreshold Regime-II test (q=0.5, sigma=0.065, u=0.95*u_q), and coupled
+//      lagged-d transient gain comparison (Gamma_qs vs Gamma_dyn).
 //
 // Compile: g++ -O3 -std=c++17 -fopenmp submission/solve_repaired.cpp -o solve_repaired
 // Run:     OMP_NUM_THREADS=4 ./solve_repaired --stats data/repaired_stats.json
@@ -483,6 +485,57 @@ int main(int argc, char** argv) {
         aw_sweep.push_back(run_aw_point(0.002, amp, 400, 0.0002, 30.0));
     }
 
+    // 6b. Noisy subthreshold Regime-II check (q=0.5, sigma=0.065, constant u=0.95*u_q=6.65, t_end=100, N=400)
+    int r2_n = 400, r2_rev = 0, r2_dom = 0;
+    const double r2_q = 0.5, r2_sig = 0.065, r2_uq = (1.0 - 0.6 * r2_q) / (r2_q - 0.4);
+    const double r2_u = 0.95 * r2_uq, r2_t_end = 100.0, r2_dt = 0.002;
+    #pragma omp parallel for schedule(static) reduction(+:r2_rev,r2_dom)
+    for (int i = 0; i < r2_n; ++i) {
+        std::mt19937_64 rng(3876010000000LL + i);
+        std::normal_distribution<double> nd;
+        double d = 1.0, m = 0.12, sqrt_dt = std::sqrt(r2_dt);
+        int rev = 0, dom = 0;
+        long long nsteps = std::llround(r2_t_end / r2_dt);
+        for (long long k = 0; k < nsteps; ++k) {
+            double dd = (1.0 + 0.4 * r2_u - d * d - r2_q * m * m) * d;
+            double dm = (0.6 + r2_u - m * m - 1.4 * d * d) * m;
+            d += r2_dt * dd + sqrt_dt * r2_sig * nd(rng);
+            m += r2_dt * dm + sqrt_dt * r2_sig * nd(rng);
+            if (d < 0.0) rev = 1;
+            if (std::fabs(m) > std::fabs(d)) dom = 1;
+        }
+        r2_rev += rev;
+        r2_dom += dom;
+    }
+
+    // 6c. Lagged-d noise-free transient m-mode gain vs quasi-steady Gamma_qs (A=7.1, sh=0..3)
+    struct LagGainRow { int sh; double w; double amp; double t0; double gam_qs; double gam_dyn; };
+    std::vector<LagGainRow> lag_gain_rows;
+    for (int sh = 0; sh < 4; ++sh) {
+        double w = 0.1 * std::pow(3.0, sh);
+        double amp = 7.1, tp = 6.0, dt_l = 0.001, t_end_l = 30.0;
+        for (int untrunc : {0, 1}) {
+            if (sh < 3 && untrunc == 1) continue;
+            double t0 = untrunc ? std::min(0.0, tp - 6.0 * w) : 0.0;
+            long long nl = std::llround((t_end_l - t0) / dt_l);
+            double d = 1.0, gam_qs = 0.0, gam_dyn = 0.0;
+            for (long long k = 0; k < nl; ++k) {
+                double t = t0 + static_cast<double>(k) * dt_l;
+                double ue = u_exact_lag(t, amp, w, t0, tp);
+                double ue_mid = u_exact_lag(t + 0.5 * dt_l, amp, w, t0, tp);
+                double k1 = (1.0 + 0.4 * ue - d * d) * d;
+                double d_mid = d + 0.5 * dt_l * k1;
+                double k2 = (1.0 + 0.4 * ue_mid - d_mid * d_mid) * d_mid;
+                d += dt_l * k2;
+                double g_qs = 0.44 * ue_mid - 0.8;
+                if (g_qs > 0.0) gam_qs += g_qs * dt_l;
+                double g_dyn = 0.6 + ue_mid - 1.4 * d_mid * d_mid;
+                if (g_dyn > 0.0) gam_dyn += g_dyn * dt_l;
+            }
+            lag_gain_rows.push_back({sh, w, amp, t0, gam_qs, gam_dyn});
+        }
+    }
+
     // 7. Write deterministic JSON (17-digit precision, no timestamps or paths)
     std::ofstream out(stats_path);
     if (!out) {
@@ -575,6 +628,32 @@ int main(int argc, char** argv) {
             << ",\"q_le_04_n\":" << e.q_le_04_n
             << ",\"q_le_04_rev\":" << e.q_le_04_rev
             << "}" << (i + 1 < aw_sweep.size() ? "," : "") << "\n";
+    }
+    out << "  ],\n";
+
+    out << "  \"regime2_noisy_subthreshold_test\": {\"q\":" << r2_q
+        << ",\"u_q\":" << r2_uq
+        << ",\"u_const\":" << r2_u
+        << ",\"sigma\":" << r2_sig
+        << ",\"t_end\":" << r2_t_end
+        << ",\"dt\":" << r2_dt
+        << ",\"n\":" << r2_n
+        << ",\"dom\":" << r2_dom
+        << ",\"rev\":" << r2_rev
+        << "},\n";
+
+    out << "  \"lagged_d_gain_audit\": [\n";
+    for (size_t i = 0; i < lag_gain_rows.size(); ++i) {
+        const auto& r = lag_gain_rows[i];
+        out << "    {\"shard\":" << r.sh
+            << ",\"w\":" << r.w
+            << ",\"A\":" << r.amp
+            << ",\"t0\":" << r.t0
+            << ",\"gamma_qs\":" << r.gam_qs
+            << ",\"gain_qs\":" << std::exp(r.gam_qs)
+            << ",\"gamma_dyn\":" << r.gam_dyn
+            << ",\"gain_dyn\":" << std::exp(r.gam_dyn)
+            << "}" << (i + 1 < lag_gain_rows.size() ? "," : "") << "\n";
     }
     out << "  ],\n";
 

@@ -1,6 +1,6 @@
-PC-3876 VERIFICATION REPORT (ILLUSTRATIVE TOY MODEL)
-====================================================
-scope: coefficients (0.4, 0.6, 1.4) and parameter ranges are illustrative toy-model choices, not Earth criteria
+PC-3876 VERIFICATION REPORT (REV. 2: 3D MHD + TOY-SDE AUDIT)
+=============================================================
+scope: 3D MHD suite at E=1e-3, Pr=1, Pm=5; toy constants (0.4, 0.6, 1.4) are illustrative only
 dispatch: pc==3876 -> dynamo() [VERIFIED]
 theorems: u_d=20/11=1.8181818182 q_h=5/7=0.7142857143 q_c=5/3=1.6666666667 q_DB=1.4000000000
 potential: DeltaU(q=1.4)=0.1600000000 kramers_exp(sig=0.065)=-75.7396
@@ -66,7 +66,43 @@ SMALL-w IMPULSIVE LIMIT (w=0.002, J=A*w*sqrt(2*pi)):
   w=0.002 A=5000.0  u_max=24.889 dur=2.627 Gamma= 8.127 dom=392/400 rev=293/400 end_neg=70 end_q=139 q<=0.4=0/12
   w=0.002 A=10000.0 u_max=49.779 dur=3.320 Gamma=18.601 dom=400/400 rev=344/400 end_neg=93 end_q=142 q<=0.4=0/12
 
-BACKGROUND EARTH-CORE ENERGY BUDGET & REFERENCE TIMESCALES (DECOUPLED FROM TOY MODEL):
+REGIME-II NOISY SUBTHRESHOLD (q=0.5, u_q=7.0, u=6.65, sigma=0.065, t_end=100): dom=400/400 rev=276/400
+LAGGED-d TRANSIENT GAIN AUDIT (A=7.1, Gamma_qs vs coupled Gamma_dyn):
+  sh=0 w=0.1 t0=  0.0 Gamma_qs= 0.0000 (1.000x) Gamma_dyn= 0.0797 (1.083x)
+  sh=1 w=0.3 t0=  0.0 Gamma_qs= 0.4201 (1.522x) Gamma_dyn= 0.7924 (2.209x)
+  sh=2 w=0.9 t0=  0.0 Gamma_qs= 3.0977 (22.147x) Gamma_dyn= 3.4010 (29.993x)
+  sh=3 w=2.7 t0=  0.0 Gamma_qs=11.4586 (94713.027x) Gamma_dyn=11.6206 (111365.301x)
+  sh=3 w=2.7 t0=-10.2 Gamma_qs=11.4715 (95942.123x) Gamma_dyn=11.6248 (111836.734x)
+W SPAN: log10(0.3 / 0.002) = 2.176 decades (150.0x)
+
+MAGIC 6.3 3D ROTATING-MHD DYNAMO SUITE (E=1e-3, Pr=1, Pm=5, r_i/r_o=0.35):
+  bench_1000step max_abs=0.000e+00 | Christensen2001 Case1: Ekin/V=30.7522(pub 30.773) Emag/V=626.7644(pub 626.41)
+  pulse_equiv_200step: rel_ekin=2.727e-03 rel_modes=1.313e-04
+  ra200k timescales: tau_conv=0.0611 tau_dip=1.1991 tau_eta=5.0 (viscous units)
+  steady ra100k Ra=1.0e+05 DipCMB=0.7620 fQfam=-0.0000 fHi=0.2228 |b10|=3.128 Rm= 39.2 Rol=0.0131 M=20.44
+  steady ra150k Ra=1.5e+05 DipCMB=0.5510 fQfam=0.0545 fHi=0.3365 |b10|=2.824 Rm= 61.4 Rol=0.0226 M=10.10
+  steady ra200k Ra=2.0e+05 DipCMB=0.4916 fQfam=0.1087 fHi=0.4113 |b10|=2.758 Rm= 81.7 Rol=0.0318 M=6.91
+  steady ra250k Ra=2.5e+05 DipCMB=0.3784 fQfam=0.1448 fHi=0.5300 |b10|=2.363 Rm=104.7 Rol=0.0436 M=4.75
+  steady ra300k Ra=3.0e+05 DipCMB=0.2794 fQfam=0.1832 fHi=0.6155 |b10|=1.965 Rm=131.2 Rol=0.0616 M=2.72
+  steady ra400k Ra=4.0e+05 DipCMB=0.2060 fQfam=0.2181 fHi=0.6960 |b10|=1.792 Rm=175.0 Rol=0.0911 M=1.62
+  steady ra600k Ra=6.0e+05 DipCMB=0.1286 fQfam=0.3191 fHi=0.7908 |b10|=1.264 Rm=254.1 Rol=0.1430 M=0.72
+  pulse p_ctrl      [train   ] A=0.0 w=1.00 J=0.000 min|b10|=2.263 minDip=0.382 Qfam_pk=0.174 fHi_pk=0.574
+  pulse p_w06_A1    [train   ] A=1.0 w=0.06 J=0.150 min|b10|=2.361 minDip=0.286 Qfam_pk=0.268 fHi_pk=0.670
+  pulse p_w06_A3    [train   ] A=3.0 w=0.06 J=0.451 min|b10|=1.612 minDip=0.138 Qfam_pk=0.467 fHi_pk=0.823
+  pulse p_w06_A8    [train   ] A=8.0 w=0.06 J=1.203 min|b10|=1.029 minDip=0.069 Qfam_pk=0.474 fHi_pk=0.896
+  pulse p_w18_A1    [train   ] A=1.0 w=0.18 J=0.451 min|b10|=1.522 minDip=0.138 Qfam_pk=0.417 fHi_pk=0.742
+  pulse p_w18_A2p5  [train   ] A=2.5 w=0.18 J=1.128 min|b10|=1.131 minDip=0.103 Qfam_pk=0.444 fHi_pk=0.854
+  pulse p_w45_A1    [train   ] A=1.0 w=0.45 J=1.128 min|b10|=1.067 minDip=0.142 Qfam_pk=0.371 fHi_pk=0.813
+  pulse p_w45_A2p5  [train   ] A=2.5 w=0.45 J=2.820 min|b10|=0.254 minDip=0.061 Qfam_pk=0.441 fHi_pk=0.914
+  pulse p_w12_A2    [held_out] A=2.0 w=0.12 J=0.602 min|b10|=1.389 minDip=0.141 Qfam_pk=0.389 fHi_pk=0.823
+  pulse p_w30_A1p5  [held_out] A=1.5 w=0.30 J=1.128 min|b10|=1.231 minDip=0.093 Qfam_pk=0.453 fHi_pk=0.846
+  pulse p_w18_A0p3  [held_out] A=0.3 w=0.18 J=0.135 min|b10|=1.932 minDip=0.301 Qfam_pk=0.239 fHi_pk=0.646
+  pulse p_w45_A0p5  [held_out] A=0.5 w=0.45 J=0.564 min|b10|=2.071 minDip=0.258 Qfam_pk=0.294 fHi_pk=0.711
+  pulse p_w06_A5    [held_out] A=5.0 w=0.06 J=0.752 min|b10|=1.298 minDip=0.077 Qfam_pk=0.469 fHi_pk=0.903
+  fit_imp: alpha=0.8887 beta=0.5481 rmse_ln=0.0568 | fit_2m: tau_u=0.030 r_d=1.1029 c_du=-0.3594 q=1.8291 r_m=20.0 c_mu=0.3972 c_md=0.0000 crit=+0.3972
+  held_out(n=5): RMSE_imp(b10)=0.2793 RMSE_2m(b10)=0.3066 RMSE_2m(DipCMB)=0.0772
+
+BACKGROUND EARTH-CORE ENERGY BUDGET & REFERENCE TIMESCALES (DECOUPLED):
   r0=250km fV=0.0086 E_L=6.381e+26 J Q_L(100yr)=2.022e+05 TW ratio_15TW=1.348e+04 tau_diff=28.0 Myr Q_diff=0.723 TW
   r0=400km fV=0.0352 E_L=2.614e+27 J Q_L(100yr)=8.283e+05 TW ratio_15TW=5.522e+04 tau_diff=71.6 Myr Q_diff=1.158 TW
   r0=500km fV=0.0687 E_L=5.105e+27 J Q_L(100yr)=1.618e+06 TW ratio_15TW=1.078e+05 tau_diff=111.8 Myr Q_diff=1.447 TW

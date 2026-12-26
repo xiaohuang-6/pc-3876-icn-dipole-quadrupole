@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Self-contained pure-stdlib verifier for PC-3876 (illustrative dipole-quadrupole toy SDE)."""
+"""Self-contained pure-stdlib verifier for PC-3876 (3D MHD MagIC suite + toy-SDE audit)."""
 
 import gzip
 import hashlib
@@ -39,8 +39,8 @@ def assert_true(cond, msg):
         raise AssertionError(msg)
 
 
-def u_exact(t, amp, w, tp=6.0):
-    z0 = (-tp - w * w) / (math.sqrt(2.0) * w)
+def u_exact(t, amp, w, tp=6.0, t0=0.0):
+    z0 = (t0 - tp - w * w) / (math.sqrt(2.0) * w)
     z1 = (t - tp - w * w) / (math.sqrt(2.0) * w)
     return (
         amp
@@ -49,6 +49,39 @@ def u_exact(t, amp, w, tp=6.0):
         * math.exp(0.5 * w * w - (t - tp))
         * (math.erf(z1) - math.erf(z0))
     )
+
+
+def sim_2mode_mhd(t_end, amp, t0, w, d0, m0, p, dt=0.005):
+    tau_u = p["tau_u"]
+    r_d = p["r_d"]
+    c_du = p["c_du"]
+    q = p["q"]
+    r_m = p["r_m"]
+    c_mu = p["c_mu"]
+    c_md = p["c_md"]
+    n = int(round(t_end / dt)) + 1
+    d, m, u = d0, m0, 0.0
+    d_min = d
+    t_min = 0.0
+    m_max = m
+    ds = [d]
+    ms = [m]
+    for k in range(n - 1):
+        t = k * dt
+        pk = amp * math.exp(-0.5 * ((t - t0) / w) ** 2) if amp > 0.0 else 0.0
+        u += dt * (pk - u) / tau_u
+        dd = r_d * (1.0 + c_du * u - d * d - q * (m * m - 1.0)) * d
+        dm = r_m * (1.0 + c_mu * u - m * m - c_md * (d * d - 1.0)) * m
+        d = max(1e-5, min(15.0, d + dt * dd))
+        m = max(1e-5, min(15.0, m + dt * dm))
+        ds.append(d)
+        ms.append(m)
+        if d < d_min:
+            d_min = d
+            t_min = (k + 1) * dt
+        if m > m_max:
+            m_max = m
+    return d_min, t_min, m_max, ds, ms
 
 
 def drift(d, m, q, u):
@@ -527,13 +560,135 @@ def verify_directory(root_dir):
     w002 = {e["A"]: e for e in by_w[0.002]}
     assert_true(w002[2000.0]["dom"] > 0 and w002[10000.0]["dom"] == 400, "w=0.002 high-A takeover failed")
 
-    return th, earth, shard_stats, rep
+    # 9. Verify noisy subthreshold Regime-II test (q=0.5, u=0.95*u_q=6.65, sigma=0.065)
+    r2 = rep["regime2_noisy_subthreshold_test"]
+    u_q_r2 = (1.0 - 0.6 * r2["q"]) / (r2["q"] - 0.4)
+    assert_true(abs(r2["u_q"] - u_q_r2) < 1e-12, "regime2 u_q mismatch")
+    assert_true(abs(r2["u_const"] - 0.95 * u_q_r2) < 1e-12, "regime2 u_const mismatch")
+    assert_true(r2["n"] == 400 and r2["rev"] > 0 and r2["dom"] >= r2["rev"], "regime2 noisy reversal check failed")
+
+    # 10. Independently verify lagged-d transient m-mode gain (Gamma_qs vs Gamma_dyn)
+    lg = rep["lagged_d_gain_audit"]
+    assert_true(len(lg) == 5, "lagged_d_gain_audit length mismatch")
+    for row in lg:
+        w = row["w"]
+        amp = row["A"]
+        t0 = row["t0"]
+        dt_l = 0.001
+        nl = int(round((30.0 - t0) / dt_l))
+        d = 1.0
+        g_qs_sum = 0.0
+        g_dyn_sum = 0.0
+        for k in range(nl):
+            t = t0 + k * dt_l
+            ue = u_exact(t, amp, w, tp=6.0, t0=t0)
+            ue_mid = u_exact(t + 0.5 * dt_l, amp, w, tp=6.0, t0=t0)
+            k1 = (1.0 + 0.4 * ue - d * d) * d
+            d_mid = d + 0.5 * dt_l * k1
+            k2 = (1.0 + 0.4 * ue_mid - d_mid * d_mid) * d_mid
+            d += dt_l * k2
+            gqs = 0.44 * ue_mid - 0.8
+            if gqs > 0.0:
+                g_qs_sum += gqs * dt_l
+            gdyn = 0.6 + ue_mid - 1.4 * d_mid * d_mid
+            if gdyn > 0.0:
+                g_dyn_sum += gdyn * dt_l
+        assert_true(abs(row["gamma_qs"] - g_qs_sum) < 1e-3, "lagged_d gamma_qs mismatch")
+        assert_true(abs(row["gamma_dyn"] - g_dyn_sum) < 1e-3, "lagged_d gamma_dyn mismatch")
+        assert_true(abs(row["gain_dyn"] - math.exp(g_dyn_sum)) < 1e-2 * max(1.0, math.exp(g_dyn_sum)),
+                    "lagged_d gain_dyn mismatch")
+    assert_true(lg[1]["shard"] == 1 and lg[1]["gamma_dyn"] > lg[1]["gamma_qs"] > 0.4,
+                "sh=1 lagged_d > gamma_qs check failed")
+
+    # 11. Verify MagIC 6.3 3D rotating-MHD summary, conservation, and held-out ODE re-integration
+    with open(os.path.join(root_dir, "data", "magic_dynamo_summary.json"), "r") as f:
+        mag = json.load(f)
+    val = mag["validation"]
+    assert_true(val["dynamo_benchmark_1000step_max_abs"] == 0.0, "MagIC benchmark mismatch")
+    c_pub = val["christensen2001_case1_published"]
+    c_got = val["ra100k_steady_final"]
+    assert_true(abs(c_got["Ekin_per_V"] - c_pub["Ekin_per_V"]) / c_pub["Ekin_per_V"] < 0.002,
+                "Christensen 2001 Case 1 Ekin mismatch")
+    assert_true(abs(c_got["Emag_per_V"] - c_pub["Emag_per_V"]) / c_pub["Emag_per_V"] < 0.002,
+                "Christensen 2001 Case 1 Emag mismatch")
+    pe = val["pulse_equiv_200step"]
+    assert_true(pe["rel_ekin"] < 5e-3 and pe["rel_modes"] < 1e-3, "MagIC pulse_equiv check failed")
+
+    bl = mag["baseline_ra200k"]
+    r_o = 1.0 / 0.65
+    assert_true(abs(bl["u_rms_eq"] - math.sqrt(2.0 * bl["Ekin_per_V_eq"])) < 1e-9, "u_rms mismatch")
+    assert_true(abs(bl["tau_conv_visc"] - 1.0 / bl["u_rms_eq"]) < 1e-9, "tau_conv mismatch")
+    assert_true(abs(bl["tau_dip_visc"] - (r_o ** 2) * 5.0 / (math.pi ** 2)) < 1e-9, "tau_dip mismatch")
+
+    st_map = {r["name"]: r for r in mag["steady_sweep"]}
+    for r in mag["steady_sweep"]:
+        assert_true(r["cons_err_vol"] < 1e-6 and r["cons_err_cmb"] < 1e-6, "steady spectral conservation failed")
+    assert_true(st_map["ra100k"]["DipCMB"] > 0.7 and st_map["ra600k"]["DipCMB"] < 0.15,
+                "steady dipole-multipole transition check failed")
+    assert_true(st_map["ra600k"]["Rol"] > 0.12 and st_map["ra600k"]["M"] < 1.0,
+                "steady ra600k multipolar regime check failed")
+
+    pmap = {p["name"]: p for p in mag["pulses"]}
+    assert_true(len(mag["pulses"]) == 13, "MagIC pulse count mismatch")
+    for p in mag["pulses"]:
+        assert_true(p["cons_err_vol"] < 1e-6 and p["cons_err_cmb"] < 1e-6, "pulse spectral conservation failed")
+        if p["A"] > 0.0:
+            j_exp = p["A"] * p["w"] * math.sqrt(2.0 * math.pi)
+            assert_true(abs(p["J"] - j_exp) < 1e-9, "pulse J identity failed")
+
+    # Verify matched-impulse collapse at J=0.451 and J=1.13-1.20
+    assert_true(abs(pmap["p_w06_A3"]["DipCMB_min"] - pmap["p_w18_A1"]["DipCMB_min"]) < 0.02,
+                "J=0.451 matched-impulse DipCMB mismatch")
+    j113 = [pmap[k]["b10_abs_min"] for k in ("p_w06_A8", "p_w18_A2p5", "p_w30_A1p5", "p_w45_A1")]
+    assert_true(max(j113) - min(j113) < 0.25, "J=1.13-1.20 matched-impulse spread too large")
+    assert_true(pmap["p_w45_A2p5"]["Edax_cmb_min"] < 25.0 and pmap["p_w45_A2p5"]["b10_abs_min"] < 0.3,
+                "p_w45_A2p5 deep collapse check failed")
+
+    # Independently re-integrate calibrated 2-mode ODE and impulse law on all 5 held-out runs
+    fm = mag["fitted_models"]
+    th2 = fm["two_mode_ode"]
+    assert_true(th2["c_mu_minus_cmd_cdu"] > 0.0, "2-mode instability criterion check failed")
+    imp_p = fm["impulse_power_law"]
+    sq_imp = []
+    sq_2m = []
+    sq_dip = []
+    assert_true(len(fm["held_out_eval"]) == 5, "held_out_eval count mismatch")
+    for he in fm["held_out_eval"]:
+        pr = pmap[he["name"]]
+        assert_true(pr["split"] == "held_out", "held_out split label mismatch")
+        pred_imp = bl["b10_0_init"] * math.exp(-imp_p["alpha"] * (pr["J"] ** imp_p["beta"]))
+        assert_true(abs(pred_imp - he["pred_imp_b10_min"]) < 1e-6, "held_out imp pred mismatch")
+        d_min, t_min, _, ds, ms = sim_2mode_mhd(
+            pr["t_end"], pr["A"], pr["t0"], pr["w"], bl["d0_init"], bl["m0_init"], th2
+        )
+        pred_b10 = d_min * bl["b10_abs_eq"]
+        dip_min = min(
+            (ds[i] ** 2 * bl["Edax_cmb_eq"]) / (ds[i] ** 2 * bl["Edax_cmb_eq"] + ms[i] ** 2 * bl["Enad_cmb_eq"])
+            for i in range(len(ds))
+        )
+        assert_true(abs(pred_b10 - he["pred_2m_b10_min"]) < 1e-2, "held_out 2m b10 re-integration mismatch")
+        assert_true(abs(dip_min - he["pred_2m_DipCMB_min"]) < 1e-2, "held_out 2m DipCMB re-integration mismatch")
+        sq_imp.append((pred_imp - pr["b10_abs_min"]) ** 2)
+        sq_2m.append((he["pred_2m_b10_min"] - pr["b10_abs_min"]) ** 2)
+        sq_dip.append((he["pred_2m_DipCMB_min"] - pr["DipCMB_min"]) ** 2)
+    assert_true(abs(math.sqrt(sum(sq_imp) / 5.0) - fm["held_out_rmse_imp_b10"]) < 1e-5, "RMSE_imp mismatch")
+    assert_true(abs(math.sqrt(sum(sq_2m) / 5.0) - fm["held_out_rmse_2m_b10"]) < 1e-5, "RMSE_2m mismatch")
+    assert_true(abs(math.sqrt(sum(sq_dip) / 5.0) - fm["held_out_rmse_2m_DipCMB"]) < 1e-5, "RMSE_DipCMB mismatch")
+
+    # Verify Clarke et al. (2026) Table 3 fixed-(E, Pm) pairs show dipole collapse at higher RaF
+    cl = {r["no"]: r for r in mag["clarke2026_table3"]}
+    assert_true(len(cl) == 19, "Clarke 2026 row count mismatch")
+    for lo_no, hi_no in [(6, 17), (7, 18), (5, 19)]:
+        assert_true(cl[hi_no]["RaF"] > cl[lo_no]["RaF"] and cl[hi_no]["fdip"] < 0.4 * cl[lo_no]["fdip"],
+                    "Clarke 2026 dipole-drop check failed for (%d, %d)" % (lo_no, hi_no))
+
+    return th, earth, shard_stats, rep, mag
 
 
-def print_report(th, earth, shard_stats, rep):
-    print("PC-3876 VERIFICATION REPORT (ILLUSTRATIVE TOY MODEL)")
-    print("====================================================")
-    print("scope: coefficients (0.4, 0.6, 1.4) and parameter ranges are illustrative toy-model choices, not Earth criteria")
+def print_report(th, earth, shard_stats, rep, mag):
+    print("PC-3876 VERIFICATION REPORT (REV. 2: 3D MHD + TOY-SDE AUDIT)")
+    print("=============================================================")
+    print("scope: 3D MHD suite at E=1e-3, Pr=1, Pm=5; toy constants (0.4, 0.6, 1.4) are illustrative only")
     print("dispatch: pc==3876 -> dynamo() [VERIFIED]")
     print("theorems: u_d=20/11=%.10f q_h=5/7=%.10f q_c=5/3=%.10f q_DB=1.4000000000" % (U_CRIT_D, Q_H, Q_C))
     print("potential: DeltaU(q=1.4)=%.10f kramers_exp(sig=0.065)=%.4f" % (th["delta_u_q1p4"], th["kramers_exp_sig0p065"]))
@@ -664,7 +819,58 @@ def print_report(th, earth, shard_stats, rep):
                e["end_neg_d"], e["end_quad"], e["q_le_04_rev"], e["q_le_04_n"])
         )
     print("")
-    print("BACKGROUND EARTH-CORE ENERGY BUDGET & REFERENCE TIMESCALES (DECOUPLED FROM TOY MODEL):")
+    r2 = rep["regime2_noisy_subthreshold_test"]
+    print(
+        "REGIME-II NOISY SUBTHRESHOLD (q=%.1f, u_q=%.1f, u=%.2f, sigma=%.3f, t_end=%.0f): dom=%d/%d rev=%d/%d"
+        % (r2["q"], r2["u_q"], r2["u_const"], r2["sigma"], r2["t_end"], r2["dom"], r2["n"], r2["rev"], r2["n"])
+    )
+    print("LAGGED-d TRANSIENT GAIN AUDIT (A=7.1, Gamma_qs vs coupled Gamma_dyn):")
+    for row in rep["lagged_d_gain_audit"]:
+        print(
+            "  sh=%d w=%.1f t0=%5.1f Gamma_qs=%7.4f (%.3fx) Gamma_dyn=%7.4f (%.3fx)"
+            % (row["shard"], row["w"], row["t0"], row["gamma_qs"], row["gain_qs"], row["gamma_dyn"], row["gain_dyn"])
+        )
+    print("W SPAN: log10(0.3 / 0.002) = %.3f decades (%.1fx)" % (math.log10(0.3 / 0.002), 0.3 / 0.002))
+    print("")
+    val = mag["validation"]
+    bl = mag["baseline_ra200k"]
+    print("MAGIC 6.3 3D ROTATING-MHD DYNAMO SUITE (E=1e-3, Pr=1, Pm=5, r_i/r_o=0.35):")
+    print(
+        "  bench_1000step max_abs=%.3e | Christensen2001 Case1: Ekin/V=%.4f(pub %.3f) Emag/V=%.4f(pub %.2f)"
+        % (val["dynamo_benchmark_1000step_max_abs"], val["ra100k_steady_final"]["Ekin_per_V"],
+           val["christensen2001_case1_published"]["Ekin_per_V"],
+           val["ra100k_steady_final"]["Emag_per_V"],
+           val["christensen2001_case1_published"]["Emag_per_V"])
+    )
+    pe = val["pulse_equiv_200step"]
+    print("  pulse_equiv_200step: rel_ekin=%.3e rel_modes=%.3e" % (pe["rel_ekin"], pe["rel_modes"]))
+    print(
+        "  ra200k timescales: tau_conv=%.4f tau_dip=%.4f tau_eta=%.1f (viscous units)"
+        % (bl["tau_conv_visc"], bl["tau_dip_visc"], bl["tau_eta_visc"])
+    )
+    for r in mag["steady_sweep"][:7]:
+        print(
+            "  steady %-6s Ra=%.1e DipCMB=%.4f fQfam=%.4f fHi=%.4f |b10|=%.3f Rm=%5.1f Rol=%.4f M=%.2f"
+            % (r["name"], r["Ra"], r["DipCMB"], r["f_Qfam_cmb"], r["f_hi_cmb"], r["abs_b10_mean"], r["Rm"], r["Rol"], r["M"])
+        )
+    for p in mag["pulses"]:
+        print(
+            "  pulse %-11s [%-8s] A=%3.1f w=%4.2f J=%5.3f min|b10|=%.3f minDip=%.3f Qfam_pk=%.3f fHi_pk=%.3f"
+            % (p["name"], p["split"], p["A"], p["w"], p["J"], p["b10_abs_min"], p["DipCMB_min"], p["Qfam_pk"], p["f_hi_cmb_pk"])
+        )
+    fm = mag["fitted_models"]
+    th2 = fm["two_mode_ode"]
+    print(
+        "  fit_imp: alpha=%.4f beta=%.4f rmse_ln=%.4f | fit_2m: tau_u=%.3f r_d=%.4f c_du=%.4f q=%.4f r_m=%.1f c_mu=%.4f c_md=%.4f crit=%+.4f"
+        % (fm["impulse_power_law"]["alpha"], fm["impulse_power_law"]["beta"], fm["impulse_power_law"]["rmse_ln"],
+           th2["tau_u"], th2["r_d"], th2["c_du"], th2["q"], th2["r_m"], th2["c_mu"], th2["c_md"], th2["c_mu_minus_cmd_cdu"])
+    )
+    print(
+        "  held_out(n=5): RMSE_imp(b10)=%.4f RMSE_2m(b10)=%.4f RMSE_2m(DipCMB)=%.4f"
+        % (fm["held_out_rmse_imp_b10"], fm["held_out_rmse_2m_b10"], fm["held_out_rmse_2m_DipCMB"])
+    )
+    print("")
+    print("BACKGROUND EARTH-CORE ENERGY BUDGET & REFERENCE TIMESCALES (DECOUPLED):")
     for row in earth["latent_rows"]:
         print(
             "  r0=%3dkm fV=%.4f E_L=%.3e J Q_L(100yr)=%.3e TW ratio_15TW=%.3e tau_diff=%.1f Myr Q_diff=%.3f TW"
@@ -802,6 +1008,31 @@ def run_tamper_tests():
     def m_aw_qle04(td):
         mutate_repaired(td, lambda d: d["aw_dependence_sweep"][16].__setitem__("q_le_04_rev", 1))
 
+    def mutate_magic(td, mut):
+        p = os.path.join(td, "data", "magic_dynamo_summary.json")
+        d = json.load(open(p))
+        mut(d)
+        json.dump(d, open(p, "w"))
+        mp = os.path.join(td, "data", "manifest.json")
+        m = json.load(open(mp))
+        m["files"]["data/magic_dynamo_summary.json"] = {"sha256": sha256_file(p), "bytes": os.path.getsize(p)}
+        json.dump(m, open(mp, "w"))
+
+    def m_r2_rev_zero(td):
+        mutate_repaired(td, lambda d: d["regime2_noisy_subthreshold_test"].__setitem__("rev", 0))
+
+    def m_lag_gamma(td):
+        mutate_repaired(td, lambda d: d["lagged_d_gain_audit"][1].__setitem__("gamma_dyn", 0.42))
+
+    def m_magic_bench(td):
+        mutate_magic(td, lambda d: d["validation"].__setitem__("dynamo_benchmark_1000step_max_abs", 1e-2))
+
+    def m_magic_pred(td):
+        mutate_magic(td, lambda d: d["fitted_models"]["held_out_eval"][0].__setitem__("pred_2m_b10_min", 0.5))
+
+    def m_magic_cons(td):
+        mutate_magic(td, lambda d: d["pulses"][0].__setitem__("cons_err_cmb", 1e-2))
+
     cases = [
         ("manifest_sha256_tamper", m_manifest_sha),
         ("gz_bitflip_tamper", m_gz_corrupt),
@@ -818,6 +1049,11 @@ def run_tamper_tests():
         ("aw_sweep_gamma_tamper", m_aw_gamma),
         ("aw_sweep_nonmonotone_tamper", m_aw_nonmono),
         ("aw_sweep_q_le04_rev_tamper", m_aw_qle04),
+        ("regime2_rev_zero_tamper", m_r2_rev_zero),
+        ("lagged_d_gamma_tamper", m_lag_gamma),
+        ("magic_bench_tamper", m_magic_bench),
+        ("magic_held_out_pred_tamper", m_magic_pred),
+        ("magic_conservation_tamper", m_magic_cons),
     ]
     for name, fn in cases:
         mutate_manifest_and_run(name, fn)
@@ -830,8 +1066,8 @@ def main():
     if "--tamper-check" in sys.argv[1:]:
         run_tamper_tests()
         return
-    th, earth, shard_stats, rep = verify_directory(ROOT)
-    print_report(th, earth, shard_stats, rep)
+    th, earth, shard_stats, rep, mag = verify_directory(ROOT)
+    print_report(th, earth, shard_stats, rep, mag)
 
 
 if __name__ == "__main__":
